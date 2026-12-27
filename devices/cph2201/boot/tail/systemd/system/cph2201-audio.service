@@ -1,0 +1,13 @@
+[Unit]
+Description=Prepare the OPPO Reno5 Pro audio profile
+Before=systemd-user-sessions.service denial.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+RuntimeDirectory=cph2201-ucm2
+# Keep the packaged UCM profiles for USB audio and other cards.
+ExecStart=/usr/bin/cp -asT /usr/share/alsa/ucm2 /run/cph2201-ucm2
+ExecStart=/usr/bin/cp -aT --remove-destination /usr/lib/modules/%v/alsa-ucm2 /run/cph2201-ucm2
+ExecStart=/usr/bin/install -Dm644 /usr/lib/modules/%v/systemd/user/alsa-ucm.conf /run/systemd/user/wireplumber.service.d/cph2201-audio.conf
+ExecStart=/usr/bin/install -Dm644 /usr/lib/modules/%v/systemd/user/alsa-ucm.conf /run/systemd/user/pipewire.service.d/cph2201-audio.conf

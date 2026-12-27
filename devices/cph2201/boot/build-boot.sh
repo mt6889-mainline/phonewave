@@ -18,6 +18,7 @@ img="out/boot-$name.img"
 for opt in CGROUPS NAMESPACES USB_CONFIGFS_ECM USB_CONFIGFS_ACM USB_CONFIGFS_F_FS \
            NETDEVICES MTK_CCCI OVERLAY_FS FUSE_FS SECURITY_LANDLOCK SECCOMP_FILTER \
            EXT4_FS EROFS_FS_ZIP DRM_MEDIATEK_V2 DRM_PANFROST MTK_COMBO \
+           SND_SOC_MT6885_MT6359 SND_SOC_TFA9874 \
            VIDEO_MEDIATEK_ISP6S_CAMSV VIDEO_OV64B VIDEO_LC898229 \
            VIDEO_IMX615 VIDEO_IMX319 VIDEO_GC02M1B VIDEO_OV02B10; do
     grep -qx "CONFIG_$opt=y" "$RENO_BUILD/.config" || { echo "Missing $opt" >&2; exit 1; }
@@ -40,6 +41,10 @@ printf '{"release":"%s"}\n' "$release" >"$work/release/manifest.json"
 cp "$RENO_BUILD/.config" "$work/release/artifacts/kernel.config"
 cp "$RENO_BUILD/System.map" "$work/release/artifacts/"
 cp -a "$here/tail" "$work/device"
+ucm="$here/../../../services/audio/ucm/ucm2"
+for profile in conf.d/mt6885-mt6359/mt6885-mt6359.conf MediaTek/mt6885/oppo-cph2201/HiFi.conf; do
+    install -Dm644 "$ucm/$profile" "$work/device/alsa-ucm2/$profile"
+done
 install -d -m755 "$work/device/braun-sensors"
 for sensor in ov64b imx615 imx319 ov02b10 gc02m1b; do
     install -m644 "$here/../../../services/camera/braun/sensors/$sensor.toml" "$work/device/braun-sensors/"
