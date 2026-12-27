@@ -1,0 +1,10 @@
+[Unit]
+Description=Prepare the CPH2201 Android Gallium driver for Droidloom
+PartOf=droidloomd.service
+StopWhenUnneeded=yes
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+RuntimeDirectory=cph2201-droidloom-mesa
+ExecStart=/usr/bin/python -I /usr/lib/modules/%v/libexec/mesa-g77.py --droidloom

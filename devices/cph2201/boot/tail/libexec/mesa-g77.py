@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
-"""Supply G77 model data for the two Mesa libraries in the 2026.12.20 root."""
+"""Supply G77 model data for known Phonewave and Droidloom Mesa builds."""
+import sys
 from hashlib import sha256
 from pathlib import Path
 from struct import pack
@@ -13,10 +14,16 @@ LIBS = {
 }
 
 
-def prepare(source, target):
+DROIDLOOM_LIBS = {
+    'libgallium_dri.so':
+        (0x162abb0, 'ed0c9ded61c3a5aafa54535bc3fc76bd6f06ffcdfb26a414d912ff7287f4409c'),
+}
+
+
+def prepare(source, target, models=LIBS):
     # Use the distribution's drivers unchanged after any package update.
     libraries = {}
-    for name, (offset, digest) in LIBS.items():
+    for name, (offset, digest) in models.items():
         path = source / name
         if not path.is_file() or sha256(data := path.read_bytes()).hexdigest() != digest:
             print('Mesa differs from the stock release, using installed drivers')
@@ -32,4 +39,8 @@ def prepare(source, target):
 
 
 if __name__ == '__main__':
-    prepare(Path('/usr/lib'), Path('/run/cph2201-mesa'))
+    if sys.argv[1:] == ['--droidloom']:
+        prepare(Path('/usr/lib/droidloom/runtime/lib64'),
+                Path('/run/cph2201-droidloom-mesa'), DROIDLOOM_LIBS)
+    else:
+        prepare(Path('/usr/lib'), Path('/run/cph2201-mesa'))
