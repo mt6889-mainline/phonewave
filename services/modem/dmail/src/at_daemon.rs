@@ -867,6 +867,7 @@ struct AtLife {
     props: ModemProps,
     imsi: Option<String>,
     rat_configured: bool,
+    missed_polls: u8,
     pending_urcs: VecDeque<Urc>,
     session: Option<DataSession>,
     dns_default: Option<bool>,
@@ -952,18 +953,22 @@ pub async fn run(mut d: Daemon<'_>) -> Result<(), String> {
     }
 }
 
+// Reserve "connecting" for an actual PDP activation attempt.
+fn idle_data_state(settings: &config::Settings) -> &'static str {
+    if settings.data_enabled && settings.radio_enabled {
+        "disconnected"
+    } else {
+        "off"
+    }
+}
+
 async fn life(d: &mut Daemon<'_>, cfg: &AtConfig) -> Result<End, String> {
     let mut props = ModemProps::starting(ONE_SLOT);
     d.bus.publish_modem(&props);
     d.bus.update_data(|p| {
         p.enabled = d.settings.data_enabled;
         p.end_session();
-        p.state = if d.settings.data_enabled {
-            "connecting"
-        } else {
-            "off"
-        }
-        .into();
+        p.state = idle_data_state(&d.settings).into();
     });
 
     if let Some(sysfs) = &cfg.modem_sysfs {
@@ -1030,6 +1035,7 @@ async fn life(d: &mut Daemon<'_>, cfg: &AtConfig) -> Result<End, String> {
         props,
         imsi: None,
         rat_configured: false,
+        missed_polls: 0,
         pending_urcs: VecDeque::new(),
         session: None,
         dns_default: None,
@@ -1208,7 +1214,7 @@ impl AtLife {
                     .iter()
                     .find(|l| l.len() >= 14 && l.bytes().all(|b| b.is_ascii_digit()))
             {
-                log(format!("SIM ready, IMSI prefix {}...", &imsi[..5]));
+                log("SIM ready");
                 self.imsi = Some(imsi.clone());
                 let files = SimFiles(self.at.clone());
                 self.phonebook = Some(Phonebook::open(d.ex, d.bus.clone(), files));
@@ -1226,7 +1232,7 @@ impl AtLife {
         if self.imsi.is_some() && !self.rat_configured {
             self.rat_configured = true;
             let apn_name = self.pick_apn();
-            if !apn_name.is_empty() {
+            if d.settings.data_enabled && !apn_name.is_empty() {
                 let _ = self
                     .at
                     .cmd(&format!(r#"AT+CGDCONT=0,"IP","{apn_name}""#))
@@ -1238,7 +1244,7 @@ impl AtLife {
                 .await
                 .ok()
                 .and_then(|l| parse_erat_mode(&l));
-            if current_mode != Some(22) {
+            if current_mode.is_some() && current_mode != Some(22) {
                 if self.at.cmd("AT+ERAT=22").await.is_ok() {
                     log("enabled 5G/4G/3G/2G RAT mode (AT+ERAT=22)");
                 } else if self.at.cmd("AT+ERAT=6").await.is_ok() {
@@ -1267,6 +1273,22 @@ impl AtLife {
             .ok()
             .and_then(|l| parse_reg(&l, "+CREG:"));
 
+        // A port timeout does not indicate a network detach. Allow a single
+        // inconclusive poll before reporting that the modem is unavailable.
+        if reg_5g.is_none() && reg_4g.is_none() && reg_cs.is_none() {
+            self.missed_polls = self.missed_polls.saturating_add(1);
+            if self.missed_polls >= 2 {
+                self.props.state = "failed".into();
+                self.props.technology = "none".into();
+                self.props.signal = 0;
+                self.props.attached = false;
+                self.props.operator.clear();
+                self.props.roaming = false;
+                d.bus.publish_modem(&self.props);
+            }
+            return;
+        }
+        self.missed_polls = 0;
         let is_reg = |r: Option<(u32, Option<u32>)>| matches!(r, Some((1 | 5, _)));
         let (registered, roaming, reg_act) = if is_reg(reg_5g) {
             let (s, a) = reg_5g.unwrap();
@@ -1834,7 +1856,12 @@ impl AtLife {
             Command::SetData(on, reply) => {
                 d.settings.data_enabled = on;
                 let _ = config::save(&d.state_dir, config::DATA_ENABLED, u8::from(on));
-                d.bus.update_data(|p| p.enabled = on);
+                d.bus.update_data(|p| {
+                    p.enabled = on;
+                    if self.session.is_none() {
+                        p.state = idle_data_state(&d.settings).into();
+                    }
+                });
                 let _ = reply.try_send(Ok(()));
                 if on {
                     self.retry_delay = FIRST_RETRY;
@@ -1846,8 +1873,12 @@ impl AtLife {
                 }
             }
             Command::Reconnect(reply) => {
+                if !d.settings.data_enabled || !d.settings.radio_enabled {
+                    let _ = reply.try_send(Err(Error::NotReady("mobile data is off".into())));
+                    return None;
+                }
                 let _ = reply.try_send(Ok(()));
-                self.disconnect_data(d, "connecting").await;
+                self.disconnect_data(d, "disconnected").await;
                 Timer::after(Duration::from_millis(800)).await;
                 self.retry_delay = FIRST_RETRY;
                 self.retry_at = None;
