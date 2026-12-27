@@ -16,9 +16,14 @@ img="out/boot-$name.img"
 (cd "$(dirname "$init_boot")" && grep -E '^[0-9a-f]{64}  init_boot.img$' SHA256SUMS | sha256sum -c -)
 [[ ${init_boot##*/} == init_boot.img ]]
 for opt in CGROUPS NAMESPACES USB_CONFIGFS_ECM USB_CONFIGFS_ACM USB_CONFIGFS_F_FS \
+           NETDEVICES FUSE_FS SECURITY_LANDLOCK SECCOMP_FILTER \
            EXT4_FS EROFS_FS_ZIP DRM_MEDIATEK_V2 DRM_PANFROST MTK_COMBO; do
     grep -qx "CONFIG_$opt=y" "$RENO_BUILD/.config" || { echo "Missing $opt" >&2; exit 1; }
 done
+if ! grep -Eq '^CONFIG_LSM="([^,"]+,)*landlock(,|")' "$RENO_BUILD/.config"; then
+    echo 'Landlock must be active for the pacman download sandbox' >&2
+    exit 1
+fi
 if grep -q '^CONFIG_CMDLINE=.*reno5pro_lk_test' "$RENO_BUILD/.config"; then
     echo 'Refusing a kernel with the 75-second reboot timer' >&2
     exit 1
