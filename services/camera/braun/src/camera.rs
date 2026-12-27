@@ -79,16 +79,18 @@ pub enum Bayer {
     Gbrg,
     Grbg,
     Rggb,
+    Mono,
 }
 
 impl Bayer {
-    /// The 10-bit Bayer media bus codes.
+    /// The 10-bit Bayer and monochrome media bus codes.
     fn from_code(code: u32) -> Option<Self> {
         match code {
             0x3007 => Some(Bayer::Bggr),
             0x300e => Some(Bayer::Gbrg),
             0x300a => Some(Bayer::Grbg),
             0x300f => Some(Bayer::Rggb),
+            0x200a => Some(Bayer::Mono),
             _ => None,
         }
     }
@@ -99,6 +101,7 @@ impl Bayer {
             Bayer::Gbrg => 0x300e,
             Bayer::Grbg => 0x300a,
             Bayer::Rggb => 0x300f,
+            Bayer::Mono => 0x200a,
         }
     }
 
@@ -109,6 +112,7 @@ impl Bayer {
             Bayer::Gbrg => *b"pGAA",
             Bayer::Grbg => *b"pgAA",
             Bayer::Rggb => *b"pRAA",
+            Bayer::Mono => *b"Y10P",
         };
         u32::from_le_bytes(code)
     }
@@ -121,6 +125,7 @@ impl Bayer {
             Bayer::Gbrg => *b"GB14",
             Bayer::Grbg => *b"GR14",
             Bayer::Rggb => *b"RG14",
+            Bayer::Mono => *b"Y14 ",
         };
         u32::from_le_bytes(code)
     }
@@ -131,7 +136,7 @@ impl Bayer {
             Bayer::Bggr => [(1, 1), (1, 0), (0, 1), (0, 0)],
             Bayer::Gbrg => [(0, 1), (0, 0), (1, 1), (1, 0)],
             Bayer::Grbg => [(1, 0), (0, 0), (1, 1), (0, 1)],
-            Bayer::Rggb => [(0, 0), (1, 0), (0, 1), (1, 1)],
+            Bayer::Rggb | Bayer::Mono => [(0, 0), (1, 0), (0, 1), (1, 1)],
         }
     }
 }
@@ -391,8 +396,12 @@ fn probe(graph: &Graph, media: &Path, entity: &Entity) -> Result<Camera, String>
     let node = entity.node.as_deref().ok_or("no device node")?;
     let sensor = v4l2::open(node).map_err(error("opening"))?;
     let format = v4l2::subdev_format(&sensor, 0).map_err(error("format"))?;
-    let bayer = Bayer::from_code(format.code)
-        .ok_or_else(|| format!("format 0x{:04x} is not 10-bit Bayer", format.code))?;
+    let bayer = Bayer::from_code(format.code).ok_or_else(|| {
+        format!(
+            "format 0x{:04x} is not 10-bit Bayer or monochrome",
+            format.code
+        )
+    })?;
     let exposure = v4l2::range(&sensor, cid::EXPOSURE).map_err(error("exposure"))?;
     let hblank = v4l2::value(&sensor, cid::HBLANK).map_err(error("horizontal blanking"))?;
     let pixel_rate = v4l2::value(&sensor, cid::PIXEL_RATE).map_err(error("pixel rate"))?;
@@ -701,7 +710,16 @@ pub fn turned(width: usize, height: usize, rotation: u32) -> (usize, usize) {
 
 #[cfg(test)]
 mod tests {
-    use super::{GainModel, clockwise};
+    use super::{Bayer, GainModel, clockwise};
+
+    #[test]
+    fn monochrome_formats() {
+        let mono = Bayer::from_code(0x200a).unwrap();
+        assert!(matches!(mono, Bayer::Mono));
+        assert_eq!(mono.mbus_code(), 0x200a);
+        assert_eq!(mono.fourcc().to_le_bytes(), *b"Y10P");
+        assert_eq!(mono.fourcc_u16().to_le_bytes(), *b"Y14 ");
+    }
 
     #[test]
     fn gain_models() {

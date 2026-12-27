@@ -12,7 +12,7 @@ struct Params {
     // [cells_x, cells_y, rotation, flags]
     // flags: bit 0 = mirror, bit 1 = is_mtk, bit 2 = has_shading,
     //        bit 3 = centre meter, bit 4 = refine (denoise/CAS/shadow floor),
-    //        bit 5 = photo-parity display lift + temporal LTM
+    //        bit 5 = photo-parity display lift + temporal LTM, bit 6 = monochrome
     dims2: vec4<u32>,
     // Bayer cell offsets for [R, G1, G2, B]
     cell_dx: vec4<u32>,
@@ -254,7 +254,10 @@ fn main(
                 peak = max(peak, c);
             }
         }
-        let avg = sum / f32(step * step);
+        var avg = sum / f32(step * step);
+        if (flags & 64u) != 0u {
+            avg = vec4<f32>(dot(avg, vec4<f32>(0.25)));
+        }
         let r0 = avg.x;
         let g1 = avg.y;
         let g2 = avg.z;

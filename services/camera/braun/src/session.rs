@@ -1016,6 +1016,7 @@ impl Session {
             .expose(exposure.lines, exposure.gain)
             .map_err(failed)?;
         let mut rendering = Rendering::neutral(&camera.colour);
+        let monochrome = matches!(camera.bayer, crate::camera::Bayer::Mono);
         match crate::profile::processing(&camera.id) {
             Ok(Some(processing)) => rendering.processing = processing,
             Ok(None) => {}
@@ -1023,6 +1024,10 @@ impl Session {
         }
         if let Some(ct) = self.wb_mode.kelvin() {
             isp::balance_manual(ct, &mut rendering, &camera.colour, exposure.digital);
+        }
+        if monochrome {
+            rendering.wb = [1.0; 3];
+            rendering.ccm = [1., 0., 0., 0., 1., 0., 0., 0., 1.];
         }
         let (mut focus, mut sweep) = match (&camera.lens, self.focus_mode) {
             (Some(lens), FocusMode::Manual(t)) => (lens_position(lens, t), None),
@@ -1407,7 +1412,7 @@ impl Session {
                     }
                 }
             }
-            if !self.awb_lock {
+            if !self.awb_lock && !monochrome {
                 if let Some(ct) = self.wb_mode.kelvin() {
                     isp::balance_manual(ct, &mut rendering, &camera.colour, exposure.digital);
                 } else {

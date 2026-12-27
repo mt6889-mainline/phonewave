@@ -2611,7 +2611,11 @@ pub(crate) fn develop_to_rgb_cpu_prepass(
     bpc_and_shading(&mut mosaic, camera, rendering, sigma_floor);
 
     // Stage 3: Edge-directed Hamilton-Adams demosaicing.
-    let mut rgb = demosaic_edge_directed(&mosaic, camera.bayer.cell());
+    let mut rgb = if matches!(camera.bayer, crate::camera::Bayer::Mono) {
+        [mosaic.clone(), mosaic.clone(), mosaic.clone()]
+    } else {
+        demosaic_edge_directed(&mosaic, camera.bayer.cell())
+    };
     drop(mosaic);
     let merged = started.elapsed();
 

@@ -994,7 +994,8 @@ impl GpuSession {
             | (u32::from(has_shading) << 2)
             | (u32::from(rendering.processing.centre_meter) << 3)
             | (u32::from(do_refine) << 4)
-            | (u32::from(rendering.preview_enhance) << 5);
+            | (u32::from(rendering.preview_enhance) << 5)
+            | (u32::from(matches!(camera.bayer, crate::camera::Bayer::Mono)) << 6);
 
         let mut shading = [[1.0f32; 4]; SHADING_NODES];
         if has_shading {

@@ -977,6 +977,11 @@ pub fn preview(
                                 }
                                 let n = (step * step) as u32;
                                 let raw = sum.map(|v| ((v + n / 2) / n) as u16);
+                                let raw = if matches!(camera.bayer, crate::camera::Bayer::Mono) {
+                                    [(raw.iter().sum::<u16>() + 2) / 4; 4]
+                                } else {
+                                    raw
+                                };
                                 let peakest = peak[0].max(peak[1]).max(peak[2]).max(peak[3]);
                                 let brightest = raw[0].max(raw[1]).max(raw[2]).max(raw[3]);
                                 let (ae_rgb, mut rgb) = if let Some(shader) = &shader {

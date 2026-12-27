@@ -1009,6 +1009,12 @@ pub(crate) fn develop_to_rgb_gpu_prepass(
     options: &DevelopOptions,
     npu_prepass: bool,
 ) -> Result<(Vec<u8>, usize, usize, Duration), String> {
+    if matches!(camera.bayer, crate::camera::Bayer::Mono) {
+        return crate::photo::develop_to_rgb_cpu_prepass(
+            groups, camera, stride, base, digital, zoom, size, rendering, options, npu_prepass,
+        )
+        .map_err(|error| error.to_string());
+    }
     let total_frames: usize = groups.iter().map(|g| g.frames.len()).sum();
     if groups.is_empty() || total_frames == 0 {
         return Err("no frames to develop".into());
