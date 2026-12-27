@@ -81,7 +81,10 @@ impl AtClient {
             .write(true)
             .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
             .open(port)?;
-        let rx_fd: OwnedFd = file.into();
+        Self::from_fd(ex, file.into())
+    }
+
+    fn from_fd(ex: &async_executor::LocalExecutor<'static>, rx_fd: OwnedFd) -> io::Result<Self> {
         let tx_raw = unsafe { libc::fcntl(rx_fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
         if tx_raw < 0 {
             return Err(io::Error::last_os_error());
@@ -159,6 +162,41 @@ impl AtClient {
 
     async fn cmd(&self, cmd: &str) -> Result<Vec<String>, String> {
         self.cmd_timeout(cmd, AT_TIMEOUT).await
+    }
+
+    async fn radio_power(&self) -> Result<bool, String> {
+        let lines = self.cmd("AT+CFUN?").await?;
+        let mode = lines.iter().find_map(|line| {
+            line.strip_prefix("+CFUN:")?
+                .split(',')
+                .next()?
+                .trim()
+                .parse::<u8>()
+                .ok()
+        });
+        match mode {
+            Some(1) => Ok(true),
+            Some(0 | 4) => Ok(false),
+            _ => Err("unknown AT+CFUN? response".into()),
+        }
+    }
+
+    /// The MD6297 can accept AT commands before it accepts a power change.
+    /// Read back the mode before retrying, even when the write timed out.
+    async fn restore_radio(&self, enabled: bool, powered: &mut bool) -> Result<(), String> {
+        *powered = self.radio_power().await?;
+        if *powered == enabled {
+            return Ok(());
+        }
+        let cmd = if enabled { "AT+CFUN=1" } else { "AT+CFUN=4" };
+        self.cmd_timeout(cmd, Duration::from_secs(10))
+            .await
+            .map_err(|e| format!("{cmd}: {e}"))?;
+        *powered = self.radio_power().await?;
+        if *powered != enabled {
+            return Err(format!("{cmd} has not taken effect"));
+        }
+        Ok(())
     }
 
     async fn send_sms_pdu(&self, tpdu_len: usize, pdu_hex: &str) -> Result<u8, String> {
@@ -395,6 +433,17 @@ async fn reader_task(rx_fd: Async<OwnedFd>, cmd_rx: Receiver<PendingCmd>, urc_tx
 }
 
 /* ---------- AT response parsers ---------- */
+
+// An empty or incomplete reply is inconclusive. Still ask for the PIN state.
+fn parse_esims(lines: &[String]) -> Option<bool> {
+    lines
+        .iter()
+        .find_map(|line| match line.strip_prefix("+ESIMS:")?.trim() {
+            "0" => Some(false),
+            "1" => Some(true),
+            _ => None,
+        })
+}
 
 fn parse_quoted(s: &str) -> String {
     let s = s.trim();
@@ -868,6 +917,8 @@ struct AtLife {
     imsi: Option<String>,
     rat_configured: bool,
     missed_polls: u8,
+    radio_retry_at: Option<Instant>,
+    radio_failures: u8,
     sms_ready: bool,
     pending_urcs: VecDeque<Urc>,
     session: Option<DataSession>,
@@ -965,6 +1016,7 @@ fn idle_data_state(settings: &config::Settings) -> &'static str {
 
 async fn life(d: &mut Daemon<'_>, cfg: &AtConfig) -> Result<End, String> {
     let mut props = ModemProps::starting(ONE_SLOT);
+    props.radio_powered = false;
     d.bus.publish_modem(&props);
     d.bus.update_data(|p| {
         p.enabled = d.settings.data_enabled;
@@ -1006,27 +1058,6 @@ async fn life(d: &mut Daemon<'_>, cfg: &AtConfig) -> Result<End, String> {
         }
     }
 
-    // Bring RF online (or off if airplane mode was saved)
-    if let Ok(lines) = at.cmd("AT+CFUN?").await {
-        let is_on = lines.iter().any(|l| l.contains("+CFUN: 1"));
-        if d.settings.radio_enabled && !is_on {
-            if let Err(e) = at.cmd_timeout("AT+CFUN=1", Duration::from_secs(10)).await {
-                log(format!("AT+CFUN=1: {e}"));
-            }
-        } else if !d.settings.radio_enabled && is_on {
-            if let Err(e) = at.cmd_timeout("AT+CFUN=4", Duration::from_secs(10)).await {
-                log(format!("AT+CFUN=4: {e}"));
-            }
-        }
-    }
-
-    props.radio_powered = d.settings.radio_enabled;
-    props.state = if d.settings.radio_enabled {
-        "starting"
-    } else {
-        "off"
-    }
-    .into();
     let mut st = AtLife {
         cfg: cfg.clone(),
         at,
@@ -1035,6 +1066,8 @@ async fn life(d: &mut Daemon<'_>, cfg: &AtConfig) -> Result<End, String> {
         imsi: None,
         rat_configured: false,
         missed_polls: 0,
+        radio_retry_at: Some(Instant::now()),
+        radio_failures: 0,
         sms_ready: false,
         pending_urcs: VecDeque::new(),
         session: None,
@@ -1062,14 +1095,16 @@ async fn life(d: &mut Daemon<'_>, cfg: &AtConfig) -> Result<End, String> {
             continue;
         }
 
-        let tick_dur = match st.retry_at {
+        let tick_dur = match st.retry_at.into_iter().chain(st.radio_retry_at).min() {
             Some(at_t) => at_t
                 .saturating_duration_since(Instant::now())
                 .min(POLL_INTERVAL),
             None => POLL_INTERVAL,
         };
 
-        let ev = {
+        let ev = if tick_dur.is_zero() {
+            Ev::Tick
+        } else {
             let urc_rx = &st.at.urc_rx;
             let commands = &d.commands;
             let signals = &mut d.signals;
@@ -1144,38 +1179,67 @@ impl AtLife {
         }
     }
 
+    fn clear_registration(&mut self, state: &str) {
+        self.props.state = state.into();
+        self.props.technology = "none".into();
+        self.props.signal = 0;
+        self.props.operator.clear();
+        self.props.roaming = false;
+        self.props.attached = false;
+    }
+
+    // Keep handling commands while RF settles. A new airplane-mode choice
+    // supersedes any outstanding retry, independently of data activation.
+    async fn restore_radio(&mut self, d: &Daemon<'_>) -> Result<(), Error> {
+        let enabled = d.settings.radio_enabled;
+        if let Err(e) = self
+            .at
+            .restore_radio(enabled, &mut self.props.radio_powered)
+            .await
+        {
+            let delay = Duration::from_secs(1 << self.radio_failures.min(5));
+            self.radio_retry_at = Some(Instant::now() + delay);
+            self.radio_failures = self.radio_failures.saturating_add(1);
+            if self.radio_failures <= 6 {
+                log(format!(
+                    "radio setup: {e}, retrying in {} s",
+                    delay.as_secs()
+                ));
+            }
+            self.clear_registration(if self.radio_failures < 4 {
+                "starting"
+            } else {
+                "failed"
+            });
+            d.bus.publish_modem(&self.props);
+            return Err(Error::Failed(e));
+        }
+        if self.radio_failures > 0 {
+            log("radio setup recovered");
+        }
+        self.radio_retry_at = None;
+        self.radio_failures = 0;
+        Ok(())
+    }
+
     async fn refresh_modem(&mut self, d: &Daemon<'_>) {
-        self.props.radio_powered = d.settings.radio_enabled;
+        // An unpowered SIM interface can report an empty slot.
+        if let Some(deadline) = self.radio_retry_at
+            && (Instant::now() < deadline || self.restore_radio(d).await.is_err())
+        {
+            return;
+        }
         if !d.settings.radio_enabled {
             self.sms_ready = false;
-            self.props.state = "off".into();
-            self.props.technology = "none".into();
-            self.props.signal = 0;
-            self.props.operator.clear();
-            self.props.roaming = false;
-            self.props.attached = false;
+            self.clear_registration("off");
             d.bus.publish_modem(&self.props);
             return;
         }
         // 1. SIM presence & PIN state
-        let sim_present = match self.at.cmd("AT+ESIMS?").await {
-            Ok(lines) => lines
-                .iter()
-                .find_map(|l| {
-                    l.strip_prefix("+ESIMS:")
-                        .and_then(|r| r.trim().parse::<u32>().ok())
-                })
-                .is_some_and(|v| v == 1),
-            Err(_) => true,
-        };
-
-        if !sim_present {
-            self.props.state = "no-sim".into();
-            self.props.technology = "none".into();
-            self.props.signal = 0;
-            self.props.operator.clear();
-            self.props.roaming = false;
-            self.props.attached = false;
+        if let Ok(lines) = self.at.cmd("AT+ESIMS?").await
+            && parse_esims(&lines) == Some(false)
+        {
+            self.clear_registration("no-sim");
             self.props.pin_retries = 0;
             self.props.number.clear();
             self.close_sim(d);
@@ -1294,12 +1358,7 @@ impl AtLife {
         if reg_5g.is_none() && reg_4g.is_none() && reg_cs.is_none() {
             self.missed_polls = self.missed_polls.saturating_add(1);
             if self.missed_polls >= 2 {
-                self.props.state = "failed".into();
-                self.props.technology = "none".into();
-                self.props.signal = 0;
-                self.props.attached = false;
-                self.props.operator.clear();
-                self.props.roaming = false;
+                self.clear_registration("failed");
                 d.bus.publish_modem(&self.props);
             }
             return;
@@ -1907,29 +1966,15 @@ impl AtLife {
             Command::SetRadioPower(powered, reply) => {
                 d.settings.radio_enabled = powered;
                 let _ = config::save(&d.state_dir, config::RADIO_ENABLED, powered.into());
-                self.props.radio_powered = powered;
                 if !powered {
                     self.retry_at = None;
                     self.disconnect_data(d, "off").await;
-                    let r = self
-                        .at
-                        .cmd_timeout("AT+CFUN=4", Duration::from_secs(10))
-                        .await
-                        .map(|_| ())
-                        .map_err(Error::Failed);
-                    self.refresh_modem(d).await;
-                    let _ = reply.try_send(r);
-                } else {
-                    let r = self
-                        .at
-                        .cmd_timeout("AT+CFUN=1", Duration::from_secs(10))
-                        .await
-                        .map(|_| ())
-                        .map_err(Error::Failed);
-                    let _ = reply.try_send(r);
-                    self.refresh_modem(d).await;
-                    self.maybe_connect_data(d).await;
                 }
+                self.radio_failures = 0;
+                let result = self.restore_radio(d).await;
+                let _ = reply.try_send(result);
+                self.refresh_modem(d).await;
+                self.maybe_connect_data(d).await;
             }
             Command::RestartRadio(reply) => {
                 if !d.settings.radio_enabled {
@@ -1941,15 +1986,14 @@ impl AtLife {
                     return None;
                 }
                 self.disconnect_data(d, "disconnected").await;
-                let _ = self.at.cmd("AT+CFUN=0").await;
+                if self.at.cmd("AT+CFUN=0").await.is_ok() {
+                    self.props.radio_powered = false;
+                    self.sms_ready = false;
+                }
                 Timer::after(RADIO_OFF).await;
-                let r = self
-                    .at
-                    .cmd_timeout("AT+CFUN=1", Duration::from_secs(10))
-                    .await
-                    .map(|_| ())
-                    .map_err(Error::Failed);
-                let _ = reply.try_send(r);
+                self.radio_failures = 0;
+                let result = self.restore_radio(d).await;
+                let _ = reply.try_send(result);
                 self.refresh_modem(d).await;
                 self.maybe_connect_data(d).await;
             }
@@ -2050,6 +2094,96 @@ impl AtLife {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sim_presence_requires_a_complete_reply() {
+        assert_eq!(parse_esims(&[]), None);
+        assert_eq!(parse_esims(&["+ESIMS:".into()]), None);
+        assert_eq!(parse_esims(&["+ESIMS: 0".into()]), Some(false));
+        assert_eq!(parse_esims(&["+ESIMS: 1".into()]), Some(true));
+    }
+
+    // Run scripted modem replies through the same AT reader used on the phone.
+    fn radio_script(script: &[(&str, &str)], attempts: &[(bool, bool, bool)]) {
+        use futures_lite::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use std::os::unix::net::UnixStream;
+
+        let ex = async_executor::LocalExecutor::new();
+        let (port, modem) = UnixStream::pair().unwrap();
+        let at = AtClient::from_fd(&ex, port.into()).unwrap();
+        let mut modem = BufReader::new(Async::new(modem).unwrap());
+        let replies = async {
+            for &(cmd, reply) in script {
+                let mut line = String::new();
+                modem.read_line(&mut line).await.unwrap();
+                assert_eq!(line.trim(), cmd);
+                modem.get_mut().write_all(reply.as_bytes()).await.unwrap();
+            }
+        };
+        let requests = async {
+            let mut powered = false;
+            for &(enabled, success, observed) in attempts {
+                let result = at.restore_radio(enabled, &mut powered).await;
+                assert_eq!(result.is_ok(), success, "{result:?}");
+                assert_eq!(powered, observed);
+            }
+        };
+        future::block_on(ex.run(future::or(future::zip(replies, requests), async {
+            Timer::after(Duration::from_secs(2)).await;
+            panic!("radio setup stalled");
+        })));
+    }
+
+    #[test]
+    fn radio_recovers_from_a_busy_modem_at_boot() {
+        radio_script(
+            &[
+                ("AT+CFUN?", "+CFUN: 0\r\nOK\r\n"),
+                ("AT+CFUN=1", "+CME ERROR: operation not allowed\r\n"),
+                ("AT+CFUN?", "+CFUN: 0\r\nOK\r\n"),
+                ("AT+CFUN=1", "OK\r\n"),
+                ("AT+CFUN?", "+CFUN: 1\r\nOK\r\n"),
+            ],
+            &[(true, false, false), (true, true, true)],
+        );
+    }
+
+    #[test]
+    fn radio_waits_for_readback_and_skips_redundant_writes() {
+        radio_script(
+            &[
+                ("AT+CFUN?", "OK\r\n"),
+                ("AT+CFUN?", "+CFUN: 4\r\nOK\r\n"),
+                ("AT+CFUN=1", "OK\r\n"),
+                ("AT+CFUN?", "+CFUN: 4\r\nOK\r\n"),
+                ("AT+CFUN?", "+CFUN: 1,0\r\nOK\r\n"),
+            ],
+            &[
+                (true, false, false),
+                (true, false, false),
+                (true, true, true),
+            ],
+        );
+    }
+
+    #[test]
+    fn airplane_mode_supersedes_a_failed_power_on() {
+        radio_script(
+            &[
+                ("AT+CFUN?", "+CFUN: 0\r\nOK\r\n"),
+                ("AT+CFUN=1", "ERROR\r\n"),
+                ("AT+CFUN?", "+CFUN: 1\r\nOK\r\n"),
+                ("AT+CFUN=4", "OK\r\n"),
+                ("AT+CFUN?", "+CFUN: 4\r\nOK\r\n"),
+                ("AT+CFUN?", "+CFUN: 4\r\nOK\r\n"),
+            ],
+            &[
+                (true, false, false),
+                (false, true, false),
+                (false, true, false),
+            ],
+        );
+    }
 
     #[test]
     fn fast_reply_after_abandoned_command() {
