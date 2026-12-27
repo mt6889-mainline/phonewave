@@ -1,0 +1,26 @@
+# OPPO project 20255, Dimensity 1000+ (MT6889) in the MT6885 family.
+codename = "cph2201"
+model = "OPPO Reno5 Pro 5G"
+chassis = "handset"
+soc = "mt6889"
+dtb = "mediatek/mt6885-oppo-reno5pro-radios.dtb"
+
+[display]
+panel = "oppo,cph2201-ana6705"
+resolution = [1080, 2400]
+refresh_hz = [60, 90]
+
+[touch]
+controller = "samsung,s6sy792"
+
+[gpu]
+compatible = "mediatek,mt6885-mali"
+
+[haptics]
+actuator = "Awinic AW8697 LRA"
+input_name = "AW8697 haptics"
+
+[boot]
+partitions = ["boot"]
+running = false
+bootloader = true
