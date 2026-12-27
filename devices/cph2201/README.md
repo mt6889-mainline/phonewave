@@ -4,9 +4,9 @@ Project 20255 uses the Dimensity 1000+ (MT6889), a Samsung ANA6705
 command-mode panel and a Samsung S6SY792 touchscreen. The board is
 identified by the first compatible, `oppo,cph2201`. The kernel exposes
 MediaTek KMS and a separate Mali-G77 Panfrost render node. Denial
-selects those nodes at launch. The panel's preferred timing is 163530 kHz
-with totals of 1150 by 2430, or 58519 mHz rounded. Panel TE measures
-about 60 Hz. The 90 Hz mode still needs a separate test.
+selects those nodes at launch. The preferred mode is 1080 × 2400 at 60 Hz
+(167670 kHz). The alternate mode runs at 90 Hz (251505 kHz). Both use
+830 Mbps per lane for command-mode transfers.
 
 ## Build
 
