@@ -1,7 +1,7 @@
 [Unit]
 Description=Denial phone session
 # The account's user.conf drop-in names who runs it; without one, nobody.
-ConditionPathExists=/etc/systemd/system/denial.service.d/user.conf
+ConditionFileNotEmpty=/etc/systemd/system/denial.service.d/user.conf
 After=systemd-logind.service systemd-user-sessions.service dbus.service systemd-udev-trigger.service
 # The session owns tty1 like a login does: logind only places a session on
 # seat0, which has VTs, when it comes with one.

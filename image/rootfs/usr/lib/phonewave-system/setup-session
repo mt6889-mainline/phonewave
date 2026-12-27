@@ -10,7 +10,7 @@ rm -rf /var/lib/denial-setup
 install -d -m 700 /var/lib/denial-setup
 cp -a /etc/skel/. /var/lib/denial-setup/
 chown -R denial-setup:denial-setup /var/lib/denial-setup
-install -Dm644 /dev/stdin /etc/systemd/system/denial.service.d/user.conf <<UNIT
+/usr/lib/phonewave-system/write-session-user <<UNIT
 [Service]
 User=denial-setup
 Group=denial-setup

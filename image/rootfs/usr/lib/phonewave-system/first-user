@@ -206,7 +206,7 @@ fi
 printf 'LANG=%s\n' "$lang" > /etc/locale.conf.new
 mv /etc/locale.conf.new /etc/locale.conf
 
-install -Dm644 /dev/stdin /etc/systemd/system/denial.service.d/user.conf <<EOF
+/usr/lib/phonewave-system/write-session-user <<EOF
 [Service]
 User=$user
 Group=$user

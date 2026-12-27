@@ -1,0 +1,14 @@
+#!/bin/sh
+# Replace the login drop-in only once its contents are on disk. A reset
+# during setup must leave either the previous account or the new one.
+set -eu
+dir=/etc/systemd/system/denial.service.d
+mkdir -p "$dir"
+file=$(mktemp "$dir/.user.XXXXXXXX")
+trap 'rm -f -- "$file"' EXIT
+cat > "$file"
+grep -qx 'User=[a-z_][a-z0-9_-]*' "$file"
+chmod 644 "$file"
+sync "$file"
+mv -fT "$file" "$dir/user.conf"
+sync "$dir"
