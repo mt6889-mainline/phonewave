@@ -868,6 +868,7 @@ struct AtLife {
     imsi: Option<String>,
     rat_configured: bool,
     missed_polls: u8,
+    sms_ready: bool,
     pending_urcs: VecDeque<Urc>,
     session: Option<DataSession>,
     dns_default: Option<bool>,
@@ -994,8 +995,6 @@ async fn life(d: &mut Daemon<'_>, cfg: &AtConfig) -> Result<End, String> {
         "AT+CREG=2",
         "AT+CEREG=2",
         "AT+C5GREG=2",
-        "AT+CMGF=0",
-        "AT+CNMI=2,2,0,1,0",
         "AT+CLIP=1",
         "AT+COPS=3,0",
     ] {
@@ -1036,6 +1035,7 @@ async fn life(d: &mut Daemon<'_>, cfg: &AtConfig) -> Result<End, String> {
         imsi: None,
         rat_configured: false,
         missed_polls: 0,
+        sms_ready: false,
         pending_urcs: VecDeque::new(),
         session: None,
         dns_default: None,
@@ -1138,6 +1138,7 @@ impl AtLife {
     /// The SIM is gone, or locked: so is what was read from it.
     fn close_sim(&mut self, d: &Daemon<'_>) {
         self.imsi = None;
+        self.sms_ready = false;
         if self.phonebook.take().is_some() {
             d.bus.contacts_changed();
         }
@@ -1146,6 +1147,7 @@ impl AtLife {
     async fn refresh_modem(&mut self, d: &Daemon<'_>) {
         self.props.radio_powered = d.settings.radio_enabled;
         if !d.settings.radio_enabled {
+            self.sms_ready = false;
             self.props.state = "off".into();
             self.props.technology = "none".into();
             self.props.signal = 0;
@@ -1207,8 +1209,23 @@ impl AtLife {
 
         self.props.pin_retries = 0;
 
-        // Read IMSI, own number, and drain any stored SMS once after SIM ready
-        if self.imsi.is_none() {
+        // MD6297 rejects SMS configuration before the SIM is ready. Retry
+        // after a busy SIM without gating registration on the SMS service.
+        let ready = pin_line.is_some_and(|line| {
+            line.split_once(":")
+                .is_some_and(|(_, state)| state.trim() == "READY")
+        });
+        if ready
+            && !self.sms_ready
+            && self.at.cmd("AT+CMGF=0").await.is_ok()
+            && self.at.cmd("AT+CNMI=2,2,0,1,0").await.is_ok()
+        {
+            self.sms_ready = true;
+            log("SIM messaging ready");
+            self.drain_stored_sms(d).await;
+        }
+
+        if ready && self.imsi.is_none() {
             if let Ok(lines) = self.at.cmd("AT+CIMI").await
                 && let Some(imsi) = lines
                     .iter()
@@ -1225,7 +1242,6 @@ impl AtLife {
             {
                 self.props.number = num;
             }
-            self.drain_stored_sms(d).await;
         }
 
         // Configure initial EPS attach APN and enable 5G/4G/3G/2G RAT mode once
@@ -1350,9 +1366,9 @@ impl AtLife {
         };
         let stored = parse_cmgl(&lines);
         for (idx, hex) in stored {
-            log(format!("draining stored SIM SMS index {idx}"));
-            self.handle_incoming_pdu(d, &hex, false).await;
-            let _ = self.at.cmd(&format!("AT+CMGD={idx}")).await;
+            if self.handle_incoming_pdu(d, &hex, false).await {
+                let _ = self.at.cmd(&format!("AT+CMGD={idx}")).await;
+            }
         }
     }
 
@@ -1615,8 +1631,9 @@ impl AtLife {
 
     async fn on_urc(&mut self, d: &Daemon<'_>, urc: Urc) {
         match urc {
-            Urc::SmsPdu(hex) => self.handle_incoming_pdu(d, &hex, true).await,
-            Urc::StatusReportPdu(hex) => self.handle_incoming_pdu(d, &hex, true).await,
+            Urc::SmsPdu(hex) | Urc::StatusReportPdu(hex) => {
+                self.handle_incoming_pdu(d, &hex, true).await;
+            }
             Urc::Line(line) => {
                 if line == "RING" || line.starts_with("+CLIP:") || line.starts_with("+ECPI:") {
                     self.refresh_calls(d).await;
@@ -1660,13 +1677,14 @@ impl AtLife {
         }
     }
 
-    async fn handle_incoming_pdu(&self, d: &Daemon<'_>, hex: &str, need_cnma: bool) {
+    async fn handle_incoming_pdu(&self, d: &Daemon<'_>, hex: &str, need_cnma: bool) -> bool {
+        let mut stored = false;
         let Some(raw) = decode_hex(hex) else {
             log("incoming SMS: invalid hex PDU");
             if need_cnma {
                 let _ = self.at.cmd("AT+CNMA").await;
             }
-            return;
+            return false;
         };
         let tpdu = match pdu::skip_smsc(&raw) {
             Ok(t) => t,
@@ -1675,7 +1693,7 @@ impl AtLife {
                 if need_cnma {
                     let _ = self.at.cmd("AT+CNMA").await;
                 }
-                return;
+                return false;
             }
         };
         match pdu::decode(tpdu) {
@@ -1690,8 +1708,8 @@ impl AtLife {
                 };
                 match done {
                     Ok(messages) => {
+                        stored = true;
                         for (id, peer) in messages {
-                            log(format!("SMS received id={id} from {peer}"));
                             d.bus.message_received(id, &peer);
                         }
                     }
@@ -1707,6 +1725,7 @@ impl AtLife {
                         ONE_SLOT,
                     );
                     if let Ok(Some((id, state))) = settled {
+                        stored = true;
                         d.bus.message_changed(id, &state);
                     }
                 }
@@ -1721,6 +1740,7 @@ impl AtLife {
         if need_cnma {
             let _ = self.at.cmd("AT+CNMA").await;
         }
+        stored
     }
 
     async fn send_sms(&self, d: &Daemon<'_>, id: u64) {
