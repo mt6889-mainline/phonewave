@@ -17,7 +17,8 @@ img="out/boot-$name.img"
 [[ ${init_boot##*/} == init_boot.img ]]
 for opt in CGROUPS NAMESPACES USB_CONFIGFS_ECM USB_CONFIGFS_ACM USB_CONFIGFS_F_FS \
            NETDEVICES MTK_CCCI OVERLAY_FS FUSE_FS SECURITY_LANDLOCK SECCOMP_FILTER \
-           EXT4_FS EROFS_FS_ZIP DRM_MEDIATEK_V2 DRM_PANFROST MTK_COMBO; do
+           EXT4_FS EROFS_FS_ZIP DRM_MEDIATEK_V2 DRM_PANFROST MTK_COMBO \
+           VIDEO_MEDIATEK_ISP6S_CAMSV VIDEO_OV64B VIDEO_LC898229; do
     grep -qx "CONFIG_$opt=y" "$RENO_BUILD/.config" || { echo "Missing $opt" >&2; exit 1; }
 done
 if ! grep -Eq '^CONFIG_LSM="([^,"]+,)*landlock(,|")' "$RENO_BUILD/.config"; then
@@ -53,7 +54,7 @@ clang/bin/clang --target=aarch64-linux-gnu -fuse-ld=lld -O2 -Wall -Werror -pie -
     "$lib/Scrt1.o" "$lib/crti.o" "$here/../../../services/modem/mtk-ccci-fsd/mtk-ccci-fsd.c" \
     "$lib/libc.so.6" "$lib/crtn.o" -o "$work/device/libexec/mtk-ccci-fsd"
 chmod 755 "$work/device/libexec/mtk-ccci-fsd"
-"$here/build-dmail.sh" "$work"
+"$here/build-services.sh" "$work"
 unpack_bootimg --boot_img "$init_boot" --out "$work/unpacked" >/dev/null
 mkdir "$work/root"
 (cd "$work/root" && lz4 -dc ../unpacked/ramdisk | cpio -idm --quiet --no-absolute-filenames --no-preserve-owner)
