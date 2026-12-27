@@ -62,6 +62,8 @@ mkdir "$work/root"
 # second copy there for requests made after switch_root frees the ramdisk.
 python3 "$RENO_TOOLS/radio-firmware.py" install "$work"
 fw="$work/usr/lib/firmware"
+# Android pre-creates an AP interface which rejects station scans.
+printf '\r\nRegP2pIfAtProbe 0\r\n' >> "$fw/wifi.cfg"
 cal=.work/device/sensor-cal
 cmp "$cal.serial" .work/device/serial
 [[ $(stat -c %s "$cal") == 28 ]]
