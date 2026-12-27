@@ -18,7 +18,8 @@ img="out/boot-$name.img"
 for opt in CGROUPS NAMESPACES USB_CONFIGFS_ECM USB_CONFIGFS_ACM USB_CONFIGFS_F_FS \
            NETDEVICES MTK_CCCI OVERLAY_FS FUSE_FS SECURITY_LANDLOCK SECCOMP_FILTER \
            EXT4_FS EROFS_FS_ZIP DRM_MEDIATEK_V2 DRM_PANFROST MTK_COMBO \
-           VIDEO_MEDIATEK_ISP6S_CAMSV VIDEO_OV64B VIDEO_LC898229; do
+           VIDEO_MEDIATEK_ISP6S_CAMSV VIDEO_OV64B VIDEO_LC898229 \
+           VIDEO_IMX615 VIDEO_IMX319 VIDEO_GC02M1B VIDEO_OV02B10; do
     grep -qx "CONFIG_$opt=y" "$RENO_BUILD/.config" || { echo "Missing $opt" >&2; exit 1; }
 done
 if ! grep -Eq '^CONFIG_LSM="([^,"]+,)*landlock(,|")' "$RENO_BUILD/.config"; then
@@ -39,6 +40,10 @@ printf '{"release":"%s"}\n' "$release" >"$work/release/manifest.json"
 cp "$RENO_BUILD/.config" "$work/release/artifacts/kernel.config"
 cp "$RENO_BUILD/System.map" "$work/release/artifacts/"
 cp -a "$here/tail" "$work/device"
+install -d -m755 "$work/device/braun-sensors"
+for sensor in ov64b imx615 imx319 ov02b10 gc02m1b; do
+    install -m644 "$here/../../../services/camera/braun/sensors/$sensor.toml" "$work/device/braun-sensors/"
+done
 # The December image has dmail but lacks the MediaTek filesystem proxy.
 # Link against the same pinned Arch Linux ARM glibc used by the rootfs.
 glibc=$(awk '/  glibc-/ {print $2}' "$RENO_TOOLS/arch-root.sha256")
