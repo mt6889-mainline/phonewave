@@ -1,0 +1,5 @@
+# GalaxyCore GC02M1B monochrome RAW10. Driver gain is in Q10 units.
+black = 64
+white = 1000
+analogue_gain = { m0 = 1, c0 = 0, m1 = 0, c1 = 1024 }
+max_gain = 16
