@@ -124,7 +124,7 @@ impl Device {
             }
             Pipeline::MtkSeninf { camsv, video } => {
                 graph.link(&camera.entity, 0, &camera.phy, 0, true)?;
-                graph.link(&camera.phy, 1, camsv, 0, true)?;
+                graph.select_receiver(&camera.phy, camsv)?;
 
                 format(&sensor, 0)?;
                 let phy = graph.node(&camera.phy)?;

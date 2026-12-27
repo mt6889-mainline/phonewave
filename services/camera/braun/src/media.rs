@@ -125,6 +125,7 @@ pub struct Entity {
 
 struct Pad {
     id: u32,
+    index: u32,
     entity: u32,
     sink: bool,
 }
@@ -244,6 +245,7 @@ impl Graph {
                 .iter()
                 .map(|pad| Pad {
                     id: pad.id,
+                    index: pad.index,
                     entity: pad.entity_id,
                     sink: pad.flags & PAD_FL_SINK != 0,
                 })
@@ -303,6 +305,34 @@ impl Graph {
             })
             .filter_map(|link| self.by_id(link.sink))
             .collect()
+    }
+
+    /// CAMSV has one capture path. Disconnect its previous receiver before
+    /// selecting a different one, leaving unrelated pipelines untouched.
+    pub fn select_receiver(&self, receiver: &str, camsv: &str) -> io::Result<()> {
+        let sink = self.entity(camsv)?;
+        for link in &self.links {
+            if link.flags & (LNK_FL_LINK_TYPE | LNK_FL_ENABLED) != LNK_FL_DATA_LINK | LNK_FL_ENABLED
+            {
+                continue;
+            }
+            let Some(to) = self.pad(link.sink) else {
+                continue;
+            };
+            if to.entity != sink.id || to.index != 0 {
+                continue;
+            }
+            let Some(from) = self.pad(link.source) else {
+                continue;
+            };
+            let Some(source) = self.by_id(from.entity) else {
+                continue;
+            };
+            if source.name != receiver || from.index != 1 {
+                self.link(&source.name, from.index as u16, camsv, 0, false)?;
+            }
+        }
+        self.link(receiver, 1, camsv, 0, true)
     }
 
     /// Turns the data link from `source`'s pad `source_pad` to `sink`'s pad
