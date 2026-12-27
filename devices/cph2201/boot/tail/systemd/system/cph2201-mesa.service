@@ -1,0 +1,9 @@
+[Unit]
+Description=Prepare Mali-G77 support for the December 2026 Phonewave image
+Before=denial.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+RuntimeDirectory=cph2201-mesa
+ExecStart=/usr/bin/python -I /usr/lib/modules/%v/libexec/mesa-g77.py

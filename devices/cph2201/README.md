@@ -62,3 +62,22 @@ Kernel updates only need the boot step. Repeating the userdata step
 would erase the installed system too. Restoring the original boot image
 alone cannot recover Android data. Leave recovery, super, vbmeta, nvdata,
 LK and the partition table untouched.
+
+## Graphics on the 2026.12.20 image
+
+This image includes the Valhall v9 PanVK backend but omits the G77 from
+its GPU model table. The CPH2201 boot tail prepares private Gallium and
+PanVK copies under /run/cph2201-mesa for the Denial session. It checks
+both original SHA-256 digests before reusing a G57 slot with the G77
+product key and name. The original packages stay intact. Other package
+versions skip this step. When updating Mesa, build the G77-aware
+mesa-denial recipe in this tree and update both packages together.
+An upstream update lacking the G77 entry can leave the screen black.
+
+The phone reports GPU ID 0x90800011. Mesa skips the architecture
+revision nibble when it forms the product key (9, 0, 0). On this unit
+PanVK enumerates Mali-G77 MC9 and Denial presents Vulkan frames at
+1080 by 2400. The primary queue and optional overlay and underlay buffers
+use more than 100 MiB of contiguous memory. The Phonewave kernel profile
+reserves 160 MiB. Both CPU clusters report capacity 1024, so the service
+passes their CPU numbers to Denial explicitly.
