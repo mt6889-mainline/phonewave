@@ -7,3 +7,7 @@ Type=oneshot
 RemainAfterExit=yes
 RuntimeDirectory=cph2201-mesa
 ExecStart=/usr/bin/python -I /usr/lib/modules/%v/libexec/mesa-g77.py
+# The shared initramfs stages system units only. Make the same G77 drivers
+# available to the Android bridge and renderer when the user session starts.
+ExecStartPost=/usr/bin/install -Dm644 /usr/lib/modules/%v/systemd/user/droidloom-mesa.conf /run/systemd/user/droidloom.service.d/cph2201.conf
+ExecStartPost=/usr/bin/install -Dm644 /usr/lib/modules/%v/systemd/user/droidloom-mesa.conf /run/systemd/user/droidloom-gpu.service.d/cph2201.conf
