@@ -1,0 +1,70 @@
+#!/usr/bin/env bash
+# Package the CPH2201 kernel and the shared Denial Mobile install ramdisk.
+set -euo pipefail
+umask 077
+here=$(cd "$(dirname "$0")" && pwd -P)
+export RENO_DISPLAY=phonewave
+source "${RENO_TOOLS:-$here/../../../../reno5pro}/env.sh"
+name=${1:?usage: build-boot.sh NAME INIT_BOOT}
+init_boot=${2:?supply the release init_boot.img}
+init_boot=$(realpath -- "$init_boot")
+cd "$ROOT"
+[[ $name =~ ^[a-zA-Z0-9_-]+$ && $# == 2 ]]
+img="out/boot-$name.img"
+[[ ! -e $img ]] || { echo "$img already exists" >&2; exit 1; }
+# Verify the release before extracting its archive.
+(cd "$(dirname "$init_boot")" && grep -E '^[0-9a-f]{64}  init_boot.img$' SHA256SUMS | sha256sum -c -)
+[[ ${init_boot##*/} == init_boot.img ]]
+for opt in CGROUPS NAMESPACES USB_CONFIGFS_ECM USB_CONFIGFS_ACM USB_CONFIGFS_F_FS \
+           EXT4_FS EROFS_FS_ZIP DRM_MEDIATEK_V2 DRM_PANFROST MTK_COMBO; do
+    grep -qx "CONFIG_$opt=y" "$RENO_BUILD/.config" || { echo "Missing $opt" >&2; exit 1; }
+done
+if grep -q '^CONFIG_CMDLINE=.*reno5pro_lk_test' "$RENO_BUILD/.config"; then
+    echo 'Refusing a kernel with the 75-second reboot timer' >&2
+    exit 1
+fi
+bash "$RENO_TOOLS/check-handoff.sh"
+work=$(mktemp -d "$ROOT/.work/cph2201.XXXXXXXX")
+trap 'rm -rf -- "$work"' EXIT
+release=$(cat "$RENO_BUILD/include/config/kernel.release")
+mkdir -p "$work/release/artifacts" "$work/release/modules-root/lib/modules/$release"
+chmod 755 "$work/release/modules-root/lib/modules/$release"
+printf '{"release":"%s"}\n' "$release" >"$work/release/manifest.json"
+cp "$RENO_BUILD/.config" "$work/release/artifacts/kernel.config"
+cp "$RENO_BUILD/System.map" "$work/release/artifacts/"
+cp -a "$here/tail" "$work/device"
+unpack_bootimg --boot_img "$init_boot" --out "$work/unpacked" >/dev/null
+mkdir "$work/root"
+(cd "$work/root" && lz4 -dc ../unpacked/ramdisk | cpio -idm --quiet --no-absolute-filenames --no-preserve-owner)
+[[ -x $work/root/init && -x $work/root/bin/fastboot ]]
+# Built-in drivers need firmware before /init mounts the boot tail. Keep a
+# second copy there for requests made after switch_root frees the ramdisk.
+python3 "$RENO_TOOLS/radio-firmware.py" install "$work"
+fw="$work/usr/lib/firmware"
+cal=.work/device/sensor-cal
+cmp "$cal.serial" .work/device/serial
+[[ $(stat -c %s "$cal") == 28 ]]
+install -m600 "$cal" "$fw/mediatek/cph2201-nanohub-cal.bin"
+wave=.work/device/aw8697_haptic_235.bin
+echo "293b0d5283f7e11364dfe44e43dd3ad99fc187d1ee1ee92a318b6ac4b6864d73  $wave" | sha256sum -c -
+install -m644 "$wave" "$fw/"
+regdb=$(awk '/  wireless-regdb-/ {print $2}' "$RENO_TOOLS/arch-root.sha256")
+(cd .work/arch/pkgs && grep '  wireless-regdb-' "$RENO_TOOLS/arch-root.sha256" | sha256sum -c -)
+bsdtar -xf ".work/arch/pkgs/$regdb" -C "$work" usr/lib/firmware/regulatory.db{,.p7s}
+cp -a "$fw" "$work/device/firmware"
+mkdir -p "$work/root/lib"
+mv "$fw" "$work/root/lib/firmware"
+chmod 755 "$work/root" "$work/device/firmware" "$work/root/lib"
+chmod 700 "$work/device/firmware/mediatek/mt6885"
+(cd "$work/root" && find . -print0 | LC_ALL=C sort -z | cpio --null -o -H newc -R 0:0 --reproducible --quiet | gzip -n -9) >"$work/ramdisk.gz"
+"$here/../../../image/boot-tail" "$work/release" "$work/device" "$work/tail.erofs"
+fsck.erofs "$work/tail.erofs"
+python3 -E "$RENO_TOOLS/pack.py" "$work/boot.img" "$work/ramdisk.gz" --tail "$work/tail.erofs"
+key=.work/reno5pro-development.pem
+[[ -f $key ]] || openssl genrsa -out "$key" 2048
+avbtool add_hash_footer --image "$work/boot.img" --partition_name boot --partition_size 33554432 \
+    --algorithm SHA256_RSA2048 --key "$key" --hash_algorithm sha256
+avbtool verify_image --image "$work/boot.img" --key "$key"
+[[ $(stat -c %s "$work/boot.img") == 33554432 ]]
+mv "$work/boot.img" "$img"
+sha256sum "$img" | tee "$img.sha256"
