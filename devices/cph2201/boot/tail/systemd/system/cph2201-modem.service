@@ -1,0 +1,23 @@
+[Unit]
+Description=OPPO Reno5 Pro MD6297 modem and volatile filesystem proxy
+After=local-fs.target
+Before=dmail.service
+Conflicts=mtk-ccci-fsd.service
+
+[Service]
+Type=exec
+RuntimeDirectory=mtk-ccci-fsd
+RuntimeDirectoryMode=0700
+UMask=0077
+PrivateMounts=yes
+ProtectHome=yes
+ProtectSystem=strict
+ReadWritePaths=/run/mtk-ccci-fsd
+NoNewPrivileges=yes
+ExecStartPre=/usr/lib/modules/%v/libexec/ccci-control check
+ExecStart=/usr/lib/modules/%v/libexec/mtk-ccci-fsd
+ExecStartPost=/usr/lib/modules/%v/libexec/ccci-control start $MAINPID
+ExecStop=/usr/lib/modules/%v/libexec/ccci-control stop
+ExecStopPost=/usr/lib/modules/%v/libexec/ccci-control stop
+TimeoutStartSec=40
+TimeoutStopSec=15

@@ -16,7 +16,7 @@ img="out/boot-$name.img"
 (cd "$(dirname "$init_boot")" && grep -E '^[0-9a-f]{64}  init_boot.img$' SHA256SUMS | sha256sum -c -)
 [[ ${init_boot##*/} == init_boot.img ]]
 for opt in CGROUPS NAMESPACES USB_CONFIGFS_ECM USB_CONFIGFS_ACM USB_CONFIGFS_F_FS \
-           NETDEVICES FUSE_FS SECURITY_LANDLOCK SECCOMP_FILTER \
+           NETDEVICES MTK_CCCI OVERLAY_FS FUSE_FS SECURITY_LANDLOCK SECCOMP_FILTER \
            EXT4_FS EROFS_FS_ZIP DRM_MEDIATEK_V2 DRM_PANFROST MTK_COMBO; do
     grep -qx "CONFIG_$opt=y" "$RENO_BUILD/.config" || { echo "Missing $opt" >&2; exit 1; }
 done
@@ -38,6 +38,22 @@ printf '{"release":"%s"}\n' "$release" >"$work/release/manifest.json"
 cp "$RENO_BUILD/.config" "$work/release/artifacts/kernel.config"
 cp "$RENO_BUILD/System.map" "$work/release/artifacts/"
 cp -a "$here/tail" "$work/device"
+# The December image has dmail but lacks the MediaTek filesystem proxy.
+# Link against the same pinned Arch Linux ARM glibc used by the rootfs.
+glibc=$(awk '/  glibc-/ {print $2}' "$RENO_TOOLS/arch-root.sha256")
+(cd .work/arch/pkgs && grep '  glibc-' "$RENO_TOOLS/arch-root.sha256" | sha256sum -c -)
+mkdir "$work/sysroot"
+bsdtar -xf ".work/arch/pkgs/$glibc" -C "$work/sysroot" usr/include usr/lib/Scrt1.o usr/lib/crti.o usr/lib/crtn.o usr/lib/libc.so.6 \
+    usr/lib/libc.so usr/lib/libc_nonshared.a usr/lib/ld-linux-aarch64.so.1 usr/lib/libm.so usr/lib/libm.so.6 usr/lib/libmvec.so.1 \
+    usr/lib/libpthread.a usr/lib/libdl.a usr/lib/libutil.a usr/lib/librt.a
+lib="$work/sysroot/usr/lib"
+clang/bin/clang --target=aarch64-linux-gnu -fuse-ld=lld -O2 -Wall -Werror -pie -fPIE \
+    --sysroot="$work/sysroot" -isystem "$RENO_BUILD/usr/include" -nostdlib \
+    -Wl,-z,relro,-z,now -Wl,--dynamic-linker=/lib/ld-linux-aarch64.so.1 \
+    "$lib/Scrt1.o" "$lib/crti.o" "$here/../../../services/modem/mtk-ccci-fsd/mtk-ccci-fsd.c" \
+    "$lib/libc.so.6" "$lib/crtn.o" -o "$work/device/libexec/mtk-ccci-fsd"
+chmod 755 "$work/device/libexec/mtk-ccci-fsd"
+"$here/build-dmail.sh" "$work"
 unpack_bootimg --boot_img "$init_boot" --out "$work/unpacked" >/dev/null
 mkdir "$work/root"
 (cd "$work/root" && lz4 -dc ../unpacked/ramdisk | cpio -idm --quiet --no-absolute-filenames --no-preserve-owner)

@@ -1,0 +1,39 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+set -eu
+md=/sys/bus/platform/devices/10209000.modem
+case $1 in
+check)
+    test -c /dev/ccci_fs && test -c /dev/ccci_rpc || exit 1
+    for part in nvdata nvcfg protect1 protect2; do
+        test -b "/dev/disk/by-partlabel/$part" || exit 1
+    done
+    test "$(cat "$md/state")" = gated
+    ;;
+start)
+    # The proxy opens the RPC port last, after mounting every overlay.
+    for i in $(seq 1 100); do
+        if readlink /proc/"$2"/fd/* | grep -qx /dev/ccci_rpc; then
+            echo start >"$md/control"
+            for j in $(seq 1 100); do
+                case $(cat "$md/state") in
+                    ready) exit 0 ;;
+                    exception|gated) exit 1 ;;
+                esac
+                sleep 0.1
+            done
+            echo 'MD1 handshake timed out' >&2
+            exit 1
+        fi
+        sleep 0.05
+    done
+    echo 'CCCI filesystem proxy did not open its RPC port' >&2
+    exit 1
+    ;;
+stop)
+    if [ -e "$md/state" ] && [ "$(cat "$md/state")" != gated ]; then
+        echo stop >"$md/control"
+    fi
+    ;;
+*) exit 2 ;;
+esac
