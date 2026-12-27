@@ -47,6 +47,9 @@ edit the list, raise `pkgrel` and run `image/pack mesa-denial`.
 - `panfrost-add-the-Mali-G78.patch`: the Pixel 6's GPU (product ID 0x9202)
   is not in panfrost's model table at 98a55f45, which has its smaller
   sibling, the G68. One entry with the G68's values.
+- `panfrost-add-the-Mali-G77.patch`: enable the Reno5 Pro GPU in Gallium
+  and PanVK. Mesa extracts (9, 0, 0) from 0x90800011, skipping the
+  architecture revision nibble. The G57 uses the same counter block.
 - `panvk-add-Valhall-v9-JM-support.patch`: enables PanVK on Valhall v9 Job
   Manager GPUs (Mali-G57, G68, G77, G78) used by the Nord CE 2 (ivan) and
   Pixel 6 (oriole), pairing Valhall descriptors, ISA, and IDVS
