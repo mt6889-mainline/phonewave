@@ -994,6 +994,9 @@ async fn life(d: &mut Daemon<'_>, cfg: &AtConfig) -> Result<End, String> {
         "AT+CLIP=1",
         "AT+COPS=3,0",
     ] {
+        if cfg.skip_clip && init == "AT+CLIP=1" {
+            continue;
+        }
         if let Err(e) = at.cmd(init).await {
             log(format!("init {init}: {e}"));
         }

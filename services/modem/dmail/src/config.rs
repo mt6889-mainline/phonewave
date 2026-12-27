@@ -43,6 +43,9 @@ pub struct AtConfig {
     pub interface: String,
     /// Optional sysfs directory whose `state` file reports `ready`.
     pub modem_sysfs: Option<String>,
+    /// Some MD6297 builds stall the command port when enabling caller ID.
+    #[serde(default)]
+    pub skip_clip: bool,
 }
 
 /// The phone as its stock Android names it, from the build's properties.
