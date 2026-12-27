@@ -1089,20 +1089,21 @@ async fn life(d: &mut Daemon<'_>, cfg: &AtConfig) -> Result<End, String> {
         Stop,
     }
 
+    // Route changes, bus requests and unrelated URCs must not postpone a
+    // registration poll indefinitely when the modem misses an indication.
+    let mut next_poll = Instant::now() + POLL_INTERVAL;
     loop {
         if let Some(urc) = st.pending_urcs.pop_front() {
             st.on_urc(d, urc).await;
             continue;
         }
 
-        let tick_dur = match st.retry_at.into_iter().chain(st.radio_retry_at).min() {
-            Some(at_t) => at_t
-                .saturating_duration_since(Instant::now())
-                .min(POLL_INTERVAL),
-            None => POLL_INTERVAL,
-        };
-
-        let ev = if tick_dur.is_zero() {
+        let deadline = st
+            .retry_at
+            .into_iter()
+            .chain(st.radio_retry_at)
+            .fold(next_poll, Instant::min);
+        let ev = if Instant::now() >= deadline {
             Ev::Tick
         } else {
             let urc_rx = &st.at.urc_rx;
@@ -1131,7 +1132,7 @@ async fn life(d: &mut Daemon<'_>, cfg: &AtConfig) -> Result<End, String> {
                             }
                         },
                         async {
-                            Timer::after(tick_dur).await;
+                            Timer::at(deadline).await;
                             Ev::Tick
                         },
                     ),
@@ -1150,6 +1151,7 @@ async fn life(d: &mut Daemon<'_>, cfg: &AtConfig) -> Result<End, String> {
             }
             Ev::Tick => {
                 st.refresh_modem(d).await;
+                next_poll = Instant::now() + POLL_INTERVAL;
                 if let Some(at_t) = st.retry_at
                     && Instant::now() >= at_t
                 {
