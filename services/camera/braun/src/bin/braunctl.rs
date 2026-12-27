@@ -15,6 +15,7 @@ use braun::proto::{NpuDenoise, Reply, Request};
 
 const USAGE: &str = "usage:
   braunctl list                          the cameras, found here without the daemon
+  braunctl fps ID                       measure steady preview delivery without saving frames
   braunctl cameras                       the cameras braun offers
   braunctl preview ID FILE               one preview frame, as a PPM
   braunctl shot ID FILE                  a photo, as a JPEG
@@ -35,6 +36,7 @@ fn main() -> ExitCode {
             Ok(())
         }
         ["cameras"] => cameras(),
+        ["fps", id] => fps(id),
         ["preview", id, file] => preview(id, file),
         ["shot", id, file] => shot(id, file, None),
         ["shot-raw", id, jpeg, raw, notes] => shot(id, jpeg, Some((raw, notes))),
@@ -193,6 +195,55 @@ fn settled(session: &mut Session, id: &str) -> Result<(Vec<u8>, u32, u32), Strin
             }
             Some(Reply::Failed(_, error)) => return Err(error),
             Some(_) | None => {}
+        }
+    }
+}
+
+fn fps(id: &str) -> Result<(), String> {
+    let mut session = Session::connect().map_err(|error| format!("braun: {error}"))?;
+    session
+        .send(&Request::Open(id.to_string()), &[])
+        .map_err(|e| e.to_string())?;
+    let mut previous = None;
+    let mut intervals = Vec::with_capacity(300);
+    let mut frames = 0;
+    loop {
+        match session.next(true).map_err(|e| e.to_string())? {
+            Some(Reply::Frame {
+                slot,
+                width,
+                height,
+                ..
+            }) => {
+                let now = Instant::now();
+                session
+                    .frame(slot, width, height)
+                    .ok_or("invalid frame slot")?;
+                session
+                    .send(&Request::Release(slot), &[])
+                    .map_err(|e| e.to_string())?;
+                frames += 1;
+                if frames < SETTLE_FRAMES {
+                    continue;
+                }
+                if let Some(last) = previous.replace(now) {
+                    intervals.push(now.duration_since(last));
+                }
+                if intervals.len() == 300 {
+                    let duration: Duration = intervals.iter().sum();
+                    intervals.sort_unstable();
+                    println!(
+                        "{id} {width}x{height} over 300 intervals: {:.2} fps, median {:.1} ms, p95 {:.1} ms, max {:.1} ms",
+                        300.0 / duration.as_secs_f32(),
+                        intervals[149].as_secs_f32() * 1000.,
+                        intervals[284].as_secs_f32() * 1000.,
+                        intervals[299].as_secs_f32() * 1000.
+                    );
+                    return Ok(());
+                }
+            }
+            Some(Reply::Failed(_, error)) => return Err(error),
+            _ => {}
         }
     }
 }
