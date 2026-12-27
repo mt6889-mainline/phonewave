@@ -64,6 +64,14 @@ clang/bin/clang --target=aarch64-linux-gnu -fuse-ld=lld -O2 -Wall -Werror -pie -
     "$lib/Scrt1.o" "$lib/crti.o" "$here/../../../services/modem/mtk-ccci-fsd/mtk-ccci-fsd.c" \
     "$lib/libc.so.6" "$lib/crtn.o" -o "$work/device/libexec/mtk-ccci-fsd"
 chmod 755 "$work/device/libexec/mtk-ccci-fsd"
+
+# Build against the target libc and the architecture-independent LV2 API.
+install -Dm644 /usr/include/lv2/core/lv2.h "$work/sysroot/usr/include/lv2/core/lv2.h"
+clang/bin/clang --target=aarch64-linux-gnu -fuse-ld=lld -O2 -Wall -Werror -fPIC -shared \
+    --sysroot="$work/sysroot" -nostdlib -Wl,-z,defs,-z,relro,-z,now \
+    "$here/../audio/speaker.c" "$lib/libc.so.6" -o "$work/device/lv2/cph2201.lv2/speaker.so"
+chmod 755 "$work/device/lv2/cph2201.lv2/speaker.so"
+
 "$here/build-services.sh" "$work"
 unpack_bootimg --boot_img "$init_boot" --out "$work/unpacked" >/dev/null
 mkdir "$work/root"
