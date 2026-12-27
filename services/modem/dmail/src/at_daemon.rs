@@ -140,7 +140,7 @@ impl AtClient {
         let wire = format!("{cmd}\r\n");
         self.write_all(wire.as_bytes())
             .await
-            .map_err(|e| format!("write {cmd}: {e}"))?;
+            .map_err(|e| format!("write AT command: {e}"))?;
 
         let res = future::or(async { Some(reply_rx.recv().await) }, async {
             Timer::after(timeout).await;
@@ -153,7 +153,7 @@ impl AtClient {
             Some(Ok(AtResult::Err(e))) => Err(e),
             Some(Ok(AtResult::Prompt)) => Err("unexpected prompt".into()),
             Some(Err(_)) => Err("AT reader closed".into()),
-            None => Err(format!("timeout waiting for {cmd}")),
+            None => Err("timeout waiting for AT response".into()),
         }
     }
 
@@ -287,43 +287,16 @@ async fn reader_task(rx_fd: Async<OwnedFd>, cmd_rx: Receiver<PendingCmd>, urc_tx
     let mut chunk = [0u8; 4096];
 
     loop {
-        if pending.is_none()
-            && let Ok(cmd) = cmd_rx.try_recv()
-        {
-            pending = Some(cmd);
-        }
-
         enum Step {
             Read(io::Result<usize>),
             Cmd(Result<PendingCmd, async_channel::RecvError>),
         }
 
-        let step = if pending.is_none() {
-            future::or(
-                async {
-                    Step::Read(
-                        rx_fd
-                            .read_with(|fd| {
-                                let n = unsafe {
-                                    libc::read(
-                                        fd.as_raw_fd(),
-                                        chunk.as_mut_ptr().cast(),
-                                        chunk.len(),
-                                    )
-                                };
-                                if n < 0 {
-                                    Err(io::Error::last_os_error())
-                                } else {
-                                    Ok(n as usize)
-                                }
-                            })
-                            .await,
-                    )
-                },
-                async { Step::Cmd(cmd_rx.recv().await) },
-            )
-            .await
-        } else {
+        // The writer queues a command before writing to the port. Both can be
+        // ready when we wake up, so install the command before taking a reply.
+        // The turn lock serializes writers. A new command also supersedes a
+        // cancelled or timed-out one, even if its final result never arrived.
+        let step = future::or(async { Step::Cmd(cmd_rx.recv().await) }, async {
             Step::Read(
                 rx_fd
                     .read_with(|fd| {
@@ -338,7 +311,8 @@ async fn reader_task(rx_fd: Async<OwnedFd>, cmd_rx: Receiver<PendingCmd>, urc_tx
                     })
                     .await,
             )
-        };
+        })
+        .await;
 
         match step {
             Step::Cmd(Ok(cmd)) => {
@@ -2022,6 +1996,52 @@ impl AtLife {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fast_reply_after_abandoned_command() {
+        use std::io::Write;
+        use std::os::unix::net::UnixStream;
+
+        future::block_on(async {
+            let (port, mut modem) = UnixStream::pair().unwrap();
+            let (commands, rx) = async_channel::bounded(1);
+            let (urcs, unsolicited) = async_channel::unbounded();
+            let mut reader = Box::pin(reader_task(Async::new(port.into()).unwrap(), rx, urcs));
+            let request = || {
+                let (reply, result) = async_channel::bounded(1);
+                commands
+                    .try_send(PendingCmd {
+                        kind: PendingKind::Final,
+                        lines: Vec::new(),
+                        reply,
+                    })
+                    .unwrap();
+                result
+            };
+            assert!(future::poll_once(&mut reader).await.is_none());
+            let abandoned = request();
+            assert!(future::poll_once(&mut reader).await.is_none());
+            drop(abandoned);
+            let result = request();
+            modem.write_all(b"+CEREG: 2,1\r\nOK\r\n").unwrap();
+            let reply = future::or(
+                async {
+                    reader.await;
+                    panic!("reader stopped")
+                },
+                async {
+                    future::or(async { result.recv().await.unwrap() }, async {
+                        Timer::after(Duration::from_secs(1)).await;
+                        panic!("reply lost")
+                    })
+                    .await
+                },
+            )
+            .await;
+            assert!(matches!(reply, AtResult::Ok(lines) if lines == ["+CEREG: 2,1"]));
+            assert!(unsolicited.is_empty());
+        });
+    }
 
     #[test]
     fn sim_file_commands() {
