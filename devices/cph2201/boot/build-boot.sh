@@ -93,6 +93,10 @@ install -m644 "$wave" "$fw/"
 regdb=$(awk '/  wireless-regdb-/ {print $2}' "$RENO_TOOLS/arch-root.sha256")
 (cd .work/arch/pkgs && grep '  wireless-regdb-' "$RENO_TOOLS/arch-root.sha256" | sha256sum -c -)
 bsdtar -xf ".work/arch/pkgs/$regdb" -C "$work" usr/lib/firmware/regulatory.db{,.p7s}
+# VENC0 loads its rate-control image on the first frame, after switch_root.
+if grep -qx CONFIG_VIDEO_MEDIATEK_MT6885_VENC=y "$RENO_BUILD/.config"; then
+    python3 "$RENO_TOOLS/vcu-tools.py" install --firmware-only "$work"
+fi
 cp -a "$fw" "$work/device/firmware"
 mkdir -p "$work/root/lib"
 mv "$fw" "$work/root/lib/firmware"
