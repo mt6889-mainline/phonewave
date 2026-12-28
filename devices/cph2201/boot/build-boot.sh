@@ -41,6 +41,8 @@ printf '{"release":"%s"}\n' "$release" >"$work/release/manifest.json"
 cp "$RENO_BUILD/.config" "$work/release/artifacts/kernel.config"
 cp "$RENO_BUILD/System.map" "$work/release/artifacts/"
 cp -a "$here/tail" "$work/device"
+# Keep the optional voltage controls with the kernel that provides their ABI.
+install -Dm755 "$RENO_TOOLS/voltage.py" "$work/device/libexec/cph2201-voltage"
 ucm="$here/../../../services/audio/ucm/ucm2"
 for profile in conf.d/mt6885-mt6359/mt6885-mt6359.conf MediaTek/mt6885/oppo-cph2201/HiFi.conf; do
     install -Dm644 "$ucm/$profile" "$work/device/alsa-ucm2/$profile"
