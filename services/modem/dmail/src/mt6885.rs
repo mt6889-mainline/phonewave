@@ -1,4 +1,4 @@
-//! On-demand MT6885 L1 receiver. The helper owns GPSDL. dmail handles each
+//! On-demand MT6885 L1/L5 receiver. The helper owns GPSDL. dmail handles each
 //! D-Bus subscriber and GeoClue's NMEA readers just as for the modem.
 
 use std::collections::BTreeSet;
@@ -10,7 +10,10 @@ use std::time::Duration;
 use async_channel::Receiver;
 use async_executor::LocalExecutor;
 use async_io::{Async, Timer};
-use futures_lite::{future, io::AsyncReadExt};
+use futures_lite::{
+    future,
+    io::{AsyncReadExt, AsyncWriteExt},
+};
 
 use crate::bus::{self, Bus, Command, Fix, LocationProps, Satellite};
 use crate::location::Report;
@@ -18,6 +21,20 @@ use crate::nmea;
 
 const SOCKET: &str = "/run/opengps-mt6885/location.sock";
 const SIZE: usize = 108;
+const DUAL_SIZE: usize = SIZE + 64;
+
+async fn read_packet(
+    stream: &mut Async<UnixStream>,
+    packet: &mut [u8; DUAL_SIZE],
+) -> std::io::Result<usize> {
+    stream.read_exact(&mut packet[..SIZE]).await?;
+    if &packet[..4] == b"OGP2" {
+        stream.read_exact(&mut packet[SIZE..]).await?;
+        Ok(DUAL_SIZE)
+    } else {
+        Ok(SIZE)
+    }
+}
 
 pub fn available() -> bool {
     Path::new("/dev/gpsdl0").exists()
@@ -80,21 +97,22 @@ async fn receive(bus: Bus, feed: nmea::Feed) {
     let mut delay = 2;
     loop {
         bus.update_chip_location(|p| *p = LocationProps::with_state("searching"));
-        if let Ok(mut stream) = Async::<UnixStream>::connect(SOCKET).await {
+        if let Ok(mut stream) = Async::<UnixStream>::connect(SOCKET).await
+            && stream.write_all(&[2]).await.is_ok()
+        {
+            // The older receiver ignores the version byte and sends OGP1.
+            let mut packet = [0u8; DUAL_SIZE];
             loop {
-                let mut packet = [0u8; SIZE];
-                let received = future::race(
-                    async { stream.read_exact(&mut packet).await.is_ok() },
+                let size = future::race(
+                    async { read_packet(&mut stream, &mut packet).await.ok() },
                     async {
                         Timer::after(Duration::from_secs(12)).await;
-                        false
+                        None
                     },
                 )
                 .await;
-                if !received {
-                    break;
-                }
-                let Some((props, report)) = decode(&packet, bus::now()) else {
+                let Some((props, report)) = size.and_then(|n| decode(&packet[..n], bus::now()))
+                else {
                     break;
                 };
                 delay = 2;
@@ -110,38 +128,51 @@ async fn receive(bus: Bus, feed: nmea::Feed) {
     }
 }
 
-// Version 1, little endian. A zero timestamp is a search report. The 32
-// pairs are GPS PRNs 1..32 in order, with C/N0 and tracked/used/orbit bits.
-fn decode(packet: &[u8; SIZE], now: i64) -> Option<(LocationProps, Option<Report>)> {
-    if &packet[..4] != b"OGP1" {
-        return None;
+// One entry per signal, one count per space vehicle. The optional second
+// table follows the same PRN ordering and never increases the geometry count.
+fn decode(packet: &[u8], now: i64) -> Option<(LocationProps, Option<Report>)> {
+    match packet.len() {
+        SIZE if &packet[..4] == b"OGP1" => (),
+        DUAL_SIZE if &packet[..4] == b"OGP2" => (),
+        _ => return None,
     }
     let time = i64::from_le_bytes(packet[4..12].try_into().ok()?);
     let mut props = LocationProps::with_state("searching");
-    for (i, pair) in packet[44..].chunks_exact(2).enumerate() {
-        let flags = pair[1];
-        if flags & !7 != 0 || (flags & 2 != 0 && flags != 7) {
-            return None;
+    let mut tracked = 0u32;
+    let mut used = 0u32;
+    for (signals, (band, frequency)) in packet[44..]
+        .chunks_exact(64)
+        .zip([("L1 C/A", 1575420000.0), ("L5", 1176450000.0)])
+    {
+        for (i, pair) in signals.chunks_exact(2).enumerate() {
+            let flags = pair[1];
+            if !matches!(flags, 0 | 1 | 5 | 7) || (flags == 0 && pair[0] != 0) {
+                return None;
+            }
+            if flags == 0 {
+                continue;
+            }
+            tracked |= 1 << i;
+            if flags & 2 != 0 {
+                used |= 1 << i;
+            }
+            props.satellites.push(Satellite {
+                system: "gps",
+                number: (i + 1) as u16,
+                band,
+                frequency: Some(frequency),
+                cn0: Some(f64::from(pair[0])),
+                elevation: None,
+                azimuth: None,
+                tracked: true,
+                used: flags & 2 != 0,
+                ephemeris: flags & 4 != 0,
+                almanac: false,
+            });
         }
-        if flags & 1 == 0 {
-            continue;
-        }
-        props.satellites_tracked += 1;
-        props.satellites_used += u32::from(flags & 2 != 0);
-        props.satellites.push(Satellite {
-            system: "gps",
-            number: (i + 1) as u16,
-            band: "L1 C/A",
-            frequency: Some(1575420000.0),
-            cn0: Some(f64::from(pair[0])),
-            elevation: None,
-            azimuth: None,
-            tracked: true,
-            used: flags & 2 != 0,
-            ephemeris: flags & 4 != 0,
-            almanac: false,
-        });
     }
+    props.satellites_tracked = tracked.count_ones();
+    props.satellites_used = used.count_ones();
     if time == 0 && props.satellites_used == 0 {
         return Some((props, None));
     }
@@ -221,6 +252,32 @@ mod tests {
         assert!(props.fix.is_none() && report.is_none());
         assert_eq!(props.state, "searching");
         assert_eq!(props.satellites_tracked, 1);
+    }
+    #[test]
+    fn counts_satellites_once_across_signals() {
+        let mut p = [0; DUAL_SIZE];
+        p[..SIZE].copy_from_slice(&sample());
+        assert!(decode(&p, 12345).is_none());
+        p[..4].copy_from_slice(b"OGP2");
+        assert!(decode(&p[..SIZE], 12345).is_none());
+        p[SIZE..SIZE + 2].copy_from_slice(&[37, 5]);
+        p[SIZE + 10..SIZE + 12].copy_from_slice(&[32, 1]);
+        let (props, report) = decode(&p, 12345).unwrap();
+        assert_eq!(props.satellites_tracked, 6);
+        assert_eq!(props.satellites_used, 4);
+        assert_eq!(report.unwrap().used, 4);
+        assert_eq!(props.satellites.len(), 7);
+        let signal = &props.satellites[5];
+        assert_eq!(
+            (signal.band, signal.number, signal.frequency),
+            ("L5", 1, Some(1176450000.))
+        );
+        assert!(signal.tracked && !signal.used);
+        p[SIZE + 1] = 7;
+        p[51] = 1;
+        assert!(decode(&p, 12345).is_none());
+        p[SIZE + 1] = 2;
+        assert!(decode(&p, 12345).is_none());
     }
     #[test]
     fn rejects_invalid_or_stale_positions() {
