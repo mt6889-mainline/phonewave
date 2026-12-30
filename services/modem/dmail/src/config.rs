@@ -32,6 +32,15 @@ pub struct Device {
     pub sit: Option<SitConfig>,
     /// VoLTE: what the modem is told about the phone. None: no VoLTE.
     pub ims: Option<ImsConfig>,
+    /// A standalone receiver shared by Location1 and the NMEA feed.
+    pub opengps: Option<OpenGpsConfig>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OpenGpsConfig {
+    /// Unix stream socket carrying OpenGPS reports.
+    pub socket: PathBuf,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -212,6 +221,15 @@ impl Device {
         let text = fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
         let device: Device =
             toml::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?;
+        if let Some(gps) = &device.opengps
+            && (!gps.socket.is_absolute()
+                || std::os::unix::net::SocketAddr::from_pathname(&gps.socket).is_err())
+        {
+            return Err(format!(
+                "{}: [opengps] requires an absolute Unix socket path",
+                path.display()
+            ));
+        }
         if device.at.is_some() && device.sit.is_some() {
             return Err(format!(
                 "{}: [at] and [sit] are two kinds of modem: name one",
@@ -352,8 +370,35 @@ dl_datagram_size = 8192
 mtu_max = 1492
 "#;
         let device: Device = toml::from_str(text).unwrap();
+        assert!(device.opengps.is_none());
         assert_eq!(device.data.dpm.tx, 24);
         assert_eq!(device.endpoint().unwrap().kind, ENDPOINT_EMBEDDED);
+    }
+
+    #[test]
+    fn opengps_is_optional_and_independent_of_modem_startup() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("device.toml");
+        let at = "[at]\nport = '/dev/test'\ninterface = 'test0'\n";
+        fs::write(&file, at).unwrap();
+        assert!(Device::load(&file).unwrap().opengps.is_none());
+
+        // The receiver can start after dmail.
+        let socket = dir.path().join("receiver.sock");
+        let config = format!("{at}[opengps]\nsocket = '{}'\n", socket.display());
+        fs::write(&file, config).unwrap();
+        let device = Device::load(&file).unwrap();
+        assert_eq!(device.opengps.unwrap().socket, socket);
+        assert_eq!(device.at.unwrap().interface, "test0");
+        for bad in [
+            "",
+            "socket = ''",
+            "socket = 'local.sock'",
+            "path = '/run/test'",
+        ] {
+            fs::write(&file, format!("{at}[opengps]\n{bad}\n")).unwrap();
+            assert!(Device::load(&file).is_err());
+        }
     }
 
     #[test]

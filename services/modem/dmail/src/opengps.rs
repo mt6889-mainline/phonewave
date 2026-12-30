@@ -1,10 +1,9 @@
-//! On-demand MT6885 L1/L5 receiver. The helper owns GPSDL. dmail handles each
-//! D-Bus subscriber and GeoClue's NMEA readers just as for the modem.
+//! OpenGPS stream client for Location1 and GeoClue's NMEA readers.
+//! The receiver service owns the hardware and starts on demand.
 
 use std::collections::BTreeSet;
-use std::os::unix::fs::FileTypeExt;
 use std::os::unix::net::UnixStream;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use async_channel::Receiver;
@@ -19,7 +18,6 @@ use crate::bus::{self, Bus, Command, Fix, LocationProps, Satellite};
 use crate::location::Report;
 use crate::nmea;
 
-const SOCKET: &str = "/run/opengps-mt6885/location.sock";
 const SIZE: usize = 108;
 const DUAL_SIZE: usize = SIZE + 64;
 
@@ -36,19 +34,21 @@ async fn read_packet(
     }
 }
 
-pub fn available() -> bool {
-    Path::new("/dev/gpsdl0").exists()
-        && Path::new(SOCKET)
-            .metadata()
-            .is_ok_and(|m| m.file_type().is_socket())
+async fn connect(socket: &Path) -> std::io::Result<Async<UnixStream>> {
+    let mut stream = Async::<UnixStream>::connect(socket).await?;
+    // Request both signal tables. Older receivers ignore this and send OGP1.
+    stream.write_all(&[2]).await?;
+    Ok(stream)
 }
 
 pub fn serve(
     ex: &LocalExecutor<'static>,
+    socket: PathBuf,
     bus: &Bus,
     feed: &nmea::Feed,
     commands: Receiver<Command>,
 ) -> Receiver<Command> {
+    eprintln!("dmail: OpenGPS socket {}", socket.display());
     bus.take_location();
     let (forward, rest) = async_channel::unbounded();
     let (bus, feed) = (bus.clone(), feed.clone());
@@ -83,7 +83,8 @@ pub fn serve(
                         drop(task.take());
                         bus.update_chip_location(|p| *p = LocationProps::with_state("off"));
                     } else if task.is_none() {
-                        task = Some(spawner.spawn(receive(bus.clone(), feed.clone())));
+                        task =
+                            Some(spawner.spawn(receive(socket.clone(), bus.clone(), feed.clone())));
                     }
                 }
             })
@@ -93,14 +94,11 @@ pub fn serve(
     rest
 }
 
-async fn receive(bus: Bus, feed: nmea::Feed) {
+async fn receive(socket: PathBuf, bus: Bus, feed: nmea::Feed) {
     let mut delay = 2;
     loop {
         bus.update_chip_location(|p| *p = LocationProps::with_state("searching"));
-        if let Ok(mut stream) = Async::<UnixStream>::connect(SOCKET).await
-            && stream.write_all(&[2]).await.is_ok()
-        {
-            // The older receiver ignores the version byte and sends OGP1.
+        if let Ok(mut stream) = connect(&socket).await {
             let mut packet = [0u8; DUAL_SIZE];
             loop {
                 let size = future::race(
@@ -229,6 +227,26 @@ mod tests {
         p[106..].copy_from_slice(&[30, 1]);
         p
     }
+    #[test]
+    fn connects_to_the_configured_receiver_when_it_appears() {
+        use std::io::{Read, Write};
+        use std::os::unix::net::UnixListener;
+
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("test.sock");
+        assert!(future::block_on(connect(&socket)).is_err());
+        let listener = UnixListener::bind(&socket).unwrap();
+        let mut client = future::block_on(connect(&socket)).unwrap();
+        let (mut server, _) = listener.accept().unwrap();
+        let mut request = [0];
+        server.read_exact(&mut request).unwrap();
+        assert_eq!(request, [2]);
+        server.write_all(&sample()).unwrap();
+        let mut packet = [0; DUAL_SIZE];
+        let size = future::block_on(read_packet(&mut client, &mut packet)).unwrap();
+        assert_eq!(&packet[..size], &sample());
+    }
+
     #[test]
     fn publishes_gps_tracks_and_an_nmea_fix() {
         let (props, report) = decode(&sample(), 12345).unwrap();

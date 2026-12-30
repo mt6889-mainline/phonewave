@@ -1586,7 +1586,7 @@ impl Bus {
         }
     }
 
-    /// From now on Location1 is the GNSS receiver's (`bcm`), which changes
+    /// From now on Location1 is the standalone GNSS receiver's, which changes
     /// it with `update_chip_location`.
     pub fn take_location(&self) {
         self.chip_location.set(true);

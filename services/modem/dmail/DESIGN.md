@@ -962,6 +962,21 @@ mtu_max = 1492
 `qmap` is `"v5"` for an IPA v4.5 or later, `"v4"` before that (WDA QMAPv4:
 QMAP with the MAPv4 checksum header and trailer).
 
+The optional `[opengps]` section selects a standalone receiver independently
+of the modem. Set `socket` to the receiver's absolute Unix stream socket path.
+
+```toml
+[opengps]
+socket = "/run/opengps/location.sock"
+```
+
+The first location subscriber opens the socket. dmail retries while a
+subscriber remains, so the receiver may start after the modem. It requests
+OGP2 reports and also accepts OGP1. The last disconnect closes the stream.
+Without this section dmail looks for a Broadcom receiver and otherwise
+leaves location to the modem. Install a compatible dmail before adding
+the section, since older builds reject unknown keys.
+
 With VoLTE or, on a Shannon modem, IMS, `[ims]` names the phone as its
 stock Android does, from the stock build's properties (`device`, the code
 name, only for SIT):

@@ -84,10 +84,12 @@ fn run() -> Result<(), String> {
             .detach();
         }
         // A GNSS receiver of its own takes the location commands.
-        let commands = match dmail::bcm::find() {
-            Some(path) => dmail::bcm::serve(&ex, path, &bus, &nmea, commands),
-            None if dmail::mt6885::available() => dmail::mt6885::serve(&ex, &bus, &nmea, commands),
-            None => commands,
+        let commands = if let Some(gps) = &device.opengps {
+            dmail::opengps::serve(&ex, gps.socket.clone(), &bus, &nmea, commands)
+        } else if let Some(path) = dmail::bcm::find() {
+            dmail::bcm::serve(&ex, path, &bus, &nmea, commands)
+        } else {
+            commands
         };
         if let Err(e) = dmail::geoclue::apply(bus.connection(), settings.wifi_location).await {
             eprintln!("dmail: {}: {e}", dmail::geoclue::CONF);
