@@ -345,11 +345,6 @@ static int capture(struct g3s *g, bool enrolling)
 	return ret;
 }
 
-static bool enrollment_fatal(int status)
-{
-	return status == 1058 || status == 1059 || status == 1142 || status == 1182;
-}
-
 static int save_template(struct g3s *g, uint32_t id)
 {
 	uint8_t p[G3S_SAVE_SIZE];
@@ -385,7 +380,7 @@ static int enroll(struct g3s *g, uint32_t *result_id)
 				ret = g3s_enrolled_sample(p, &remaining, &id);
 				if (!ret && remaining > last) ret = -EPROTO;
 				if (!ret) code = 0;
-			} else if (enrollment_fatal(added)) {
+			} else if (g3s_enrollment_fatal(added)) {
 				fprintf(stderr, "G3s enrollment ended by app: %d\n", added);
 				ret = -EACCES;
 			} else {

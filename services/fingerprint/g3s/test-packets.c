@@ -59,6 +59,12 @@ int main(void)
 	assert(g3s_get32(p + 4) == 1001 && g3s_get32(p + 8) == 2 && g3s_get32(p + 0x24) == 1);
 	assert(g3s_compare_code(1008) == 1 && g3s_compare_code(1010) == 3);
 
+	/* A canceled enrollment must stop instead of prompting for more samples. */
+	assert(g3s_enrollment_fatal(1154));
+	assert(g3s_enrollment_fatal(1058) && g3s_enrollment_fatal(1059));
+	assert(g3s_enrollment_fatal(1142) && g3s_enrollment_fatal(1182));
+	assert(!g3s_enrollment_fatal(0) && !g3s_enrollment_fatal(1046));
+
 	printf("g3s packets ok\n");
 	return 0;
 }

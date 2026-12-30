@@ -50,6 +50,15 @@
 
 #define G3S_DATA_PATH       "/data/vendor_de/0/fpdata"
 
+/* Signed app reports GF_ERROR_NEED_CANCLE_ENROLL after CheckRegist fails. */
+#define G3S_NEED_CANCEL_ENROLL 1154
+
+static inline int g3s_enrollment_fatal(int status)
+{
+	return status == 1058 || status == 1059 || status == 1142 ||
+	       status == G3S_NEED_CANCEL_ENROLL || status == 1182;
+}
+
 static inline void g3s_put32(uint8_t *p, uint32_t v)
 {
 	for (unsigned i = 0; i < 4; i++)
