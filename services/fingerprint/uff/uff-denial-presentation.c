@@ -208,8 +208,8 @@ static int control_command(const char *command, bool *finish_requested, bool *pr
     return 0;
 }
 
-/* presentation AREA PROFILE LIGHTING DENIAL_PID DENIAL_UID: the sensor's
- * area (uff_contact_area_parse), Denial's fingerprint profile, the lighting
+/* presentation AREA SENSOR LIGHTING DENIAL_PID DENIAL_UID: the sensor's
+ * area (uff_contact_area_parse), Denial's sensor identifier, the lighting
  * device, and the Denial process the root helper chose, whose Wayland
  * socket XDG_RUNTIME_DIR and WAYLAND_DISPLAY name. */
 int main(int argc, char **argv) {
@@ -221,7 +221,7 @@ int main(int argc, char **argv) {
     sigaction(SIGHUP, &sa, NULL);
     signal(SIGPIPE, SIG_IGN);
     if (geteuid() != 0 || argc != 6) return 2;
-    /* The root helper names the sensor's Denial profile and its lighting
+    /* The root helper names the sensor's Denial identifier and its lighting
      * device, both from the phone's boot image tail. */
     const char *sensor=argv[2],*lighting=argv[3];
     if (!*sensor || strncmp(lighting,"/dev/",5)) return 2;
