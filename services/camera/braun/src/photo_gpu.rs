@@ -1011,7 +1011,16 @@ pub(crate) fn develop_to_rgb_gpu_prepass(
 ) -> Result<(Vec<u8>, usize, usize, Duration), String> {
     if matches!(camera.bayer, crate::camera::Bayer::Mono) {
         return crate::photo::develop_to_rgb_cpu_prepass(
-            groups, camera, stride, base, digital, zoom, size, rendering, options, npu_prepass,
+            groups,
+            camera,
+            stride,
+            base,
+            digital,
+            zoom,
+            size,
+            rendering,
+            options,
+            npu_prepass,
         )
         .map_err(|error| error.to_string());
     }

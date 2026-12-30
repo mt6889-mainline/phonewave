@@ -79,13 +79,19 @@ fn orientation_for_rotation(rotation: u32) -> u16 {
     }
 }
 
-fn cfa_pattern(bayer: Bayer) -> [u8; 4] {
-    match bayer {
+fn cfa_pattern(bayer: Bayer) -> io::Result<[u8; 4]> {
+    Ok(match bayer {
         Bayer::Rggb => [0, 1, 1, 2],
         Bayer::Grbg => [1, 0, 2, 1],
         Bayer::Gbrg => [1, 2, 0, 1],
         Bayer::Bggr => [2, 1, 1, 0],
-    }
+        Bayer::Mono => {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "monochrome DNG export requires a single-channel writer",
+            ));
+        }
+    })
 }
 
 fn mat3_mul(a: [f64; 9], b: [f64; 9]) -> [f64; 9] {
@@ -277,7 +283,7 @@ pub fn write_dng(
         ifd0.push_ascii(TAG_DATETIME, dt);
     }
     ifd0.push_shorts(TAG_CFA_REPEAT_PATTERN_DIM, &[2, 2]);
-    ifd0.push_bytes(TAG_CFA_PATTERN, &cfa_pattern(camera.bayer));
+    ifd0.push_bytes(TAG_CFA_PATTERN, &cfa_pattern(camera.bayer)?);
     ifd0.push_long(TAG_EXIF_IFD, 0);
     if gps_ifd.is_some() {
         ifd0.push_long(TAG_GPS_IFD, 0);
@@ -334,6 +340,12 @@ pub fn write_dng(
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
+
+    #[test]
+    fn monochrome_export_does_not_claim_a_bayer_pattern() {
+        let error = super::cfa_pattern(crate::camera::Bayer::Mono).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::Unsupported);
+    }
     use std::path::PathBuf;
 
     use crate::camera::{Bayer, Camera, Colour, Facing, Pipeline};

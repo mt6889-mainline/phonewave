@@ -215,7 +215,12 @@ fn calibration_path(file: &Path) -> Option<std::path::PathBuf> {
 
 fn tail_path(dir: &str, file: &Path) -> Option<std::path::PathBuf> {
     let release = std::fs::read_to_string("/proc/sys/kernel/osrelease").ok()?;
-    Some(Path::new("/usr/lib/modules").join(release.trim()).join(dir).join(file))
+    Some(
+        Path::new("/usr/lib/modules")
+            .join(release.trim())
+            .join(dir)
+            .join(file),
+    )
 }
 
 fn load_tail<T: for<'de> Deserialize<'de>>(dir: &str, file: &Path) -> Result<Option<T>, String> {
