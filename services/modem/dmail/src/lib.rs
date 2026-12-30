@@ -14,6 +14,7 @@ pub mod location;
 pub mod locked;
 pub mod mms;
 pub mod modem;
+pub mod mt6885;
 pub mod netlink;
 pub mod network;
 pub mod nmea;

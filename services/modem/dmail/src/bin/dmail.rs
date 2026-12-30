@@ -86,6 +86,7 @@ fn run() -> Result<(), String> {
         // A GNSS receiver of its own takes the location commands.
         let commands = match dmail::bcm::find() {
             Some(path) => dmail::bcm::serve(&ex, path, &bus, &nmea, commands),
+            None if dmail::mt6885::available() => dmail::mt6885::serve(&ex, &bus, &nmea, commands),
             None => commands,
         };
         if let Err(e) = dmail::geoclue::apply(bus.connection(), settings.wifi_location).await {
