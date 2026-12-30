@@ -68,12 +68,17 @@ if [ -f "$device/stock-firmware.conf" ]; then
     fi
   done <<<"$points"
 fi
-# Compressed with LZ4: the firmware and System.map shrink by about half,
+# LZ4 compresses the firmware and System.map by about half,
 # which a boot partition with little room left needs (the RedMagic's, once
 # its kernel carries BTF). Every perpetua kernel reads it (EROFS_FS_ZIP);
 # erofs stores the zstd modules as they are, since they do not shrink.
+# A device may select LZMA when its kernel enables EROFS_FS_ZIP_LZMA.
 # A checkout made with a loose umask leaves group-writable files; the
 # fingerprint helper takes nothing from a folder others may write.
 chmod -R go-w "$stage"
-mkfs.erofs --quiet -b4096 -zlz4hc --all-root -T0 "$output" "$stage" >/dev/null
+compression=${PHONEWAVE_TAIL_COMPRESSION:-lz4hc}
+case $compression in lz4hc|lzma) ;;
+  *) echo "boot-tail: unsupported compression $compression" >&2; exit 1 ;;
+esac
+mkfs.erofs --quiet -b4096 -z"$compression" --all-root -T0 "$output" "$stage" >/dev/null
 echo "$output: $name, $(($(stat -c %s "$output") / 1048576)) MiB"
