@@ -4,3 +4,6 @@ interface = "ccmni0"
 modem_sysfs = "/sys/bus/platform/devices/10209000.modem"
 # This modem queues subsequent AT replies behind CLIP for about 30 seconds.
 skip_clip = true
+
+[opengps]
+socket = "/run/opengps-mt6885/location.sock"
