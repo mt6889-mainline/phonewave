@@ -241,6 +241,43 @@ fn contact_area(profile: &Path) -> Result<String> {
         field("y")?
     ))
 }
+/// procfs encloses comm in parentheses and permits parentheses and spaces
+/// inside it. The parent is the second field after the final closing one.
+fn process_parent(stat: &str) -> Option<i32> {
+    let (identity, fields) = stat.rsplit_once(") ")?;
+    let (pid, _) = identity.split_once(" (")?;
+    if pid.parse::<i32>().ok()? <= 0 {
+        return None;
+    }
+    let mut fields = fields.split_ascii_whitespace();
+    if fields.next()?.len() != 1 {
+        return None;
+    }
+    let parent = fields.next()?.parse::<i32>().ok()?;
+    (parent >= 0).then_some(parent)
+}
+
+fn compositor_pids(proc: &Path, main: i32, deniald: &Path) -> io::Result<Vec<i32>> {
+    let executable = |pid: i32| fs::read_link(proc.join(pid.to_string()).join("exe")).ok();
+    if executable(main).as_deref() == Some(deniald) {
+        return Ok(vec![main]);
+    }
+    // /proc/PID/task/PID/children needs CONFIG_CHECKPOINT_RESTORE. Walk
+    // stat instead, keeping the same immediate-parent and executable checks.
+    Ok(fs::read_dir(proc)?
+        .filter_map(|entry| {
+            let entry = entry.ok()?;
+            let pid = entry.file_name().to_str()?.parse::<i32>().ok()?;
+            if pid <= 0 {
+                return None;
+            }
+            let stat = fs::read_to_string(entry.path().join("stat")).ok()?;
+            (process_parent(&stat) == Some(main) && executable(pid).as_deref() == Some(deniald))
+                .then_some(pid)
+        })
+        .collect())
+}
+
 /// The Denial on the screen, its runtime folder and its one Wayland socket.
 /// It runs as whoever owns it: setup's account until setup restarts it as
 /// the account it made, though the service names that account already.
@@ -267,20 +304,11 @@ fn compositor() -> Result<(i32, u32, String, String)> {
         out.status.success() && main > 0 && fields.get("ActiveState") == Some(&"active"),
         "Denial service unavailable",
     )?;
-    let executable = |pid: i32| fs::read_link(format!("/proc/{pid}/exe")).ok();
     let deniald = Path::new("/usr/bin/deniald");
     // The service runs deniald itself or a session script whose one deniald
     // child is Denial. Its PAM session moves both out of the service cgroup.
-    let denial: Vec<i32> = if executable(main).as_deref() == Some(deniald) {
-        vec![main]
-    } else {
-        fs::read_to_string(format!("/proc/{main}/task/{main}/children"))
-            .map_err(|_| "Denial process unavailable")?
-            .split_whitespace()
-            .filter_map(|p| p.parse().ok())
-            .filter(|&p| executable(p).as_deref() == Some(deniald))
-            .collect()
-    };
+    let denial = compositor_pids(Path::new("/proc"), main, deniald)
+        .map_err(|_| "Denial process unavailable")?;
     require(denial.len() == 1, "Denial process unavailable")?;
     let pid = denial[0];
     let uid = fs::metadata(format!("/proc/{pid}"))
@@ -1288,6 +1316,65 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn process_parent_handles_spaces_and_parentheses_in_comm() {
+        for comm in ["deniald", "denial session", "a ) b (c)", "a) S 999 (b"] {
+            assert_eq!(
+                process_parent(&format!("1032 ({comm}) S 896 896 0")),
+                Some(896)
+            );
+        }
+        assert_eq!(process_parent("1 (init) S 0 1 1"), Some(0));
+        for bad in [
+            "",
+            "1 init S 0",
+            "1 (init)",
+            "1 (init) S",
+            "1 (init) S -1",
+            "0 (init) S 1",
+            "x (init) S 1",
+            "1 (init) SS 1",
+            "1 (init) S x",
+        ] {
+            assert_eq!(process_parent(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn compositor_discovery_needs_no_children_file_and_keeps_parent_checks() {
+        use std::os::unix::fs::symlink;
+        let dir = scratch("compositor-proc");
+        let deniald = Path::new("/usr/bin/deniald");
+        let process = |pid: i32, parent: i32, exe: &Path| {
+            let path = dir.join(pid.to_string());
+            fs::create_dir(&path).unwrap();
+            fs::write(
+                path.join("stat"),
+                format!("{pid} (session (test)) S {parent} 0"),
+            )
+            .unwrap();
+            symlink(exe, path.join("exe")).unwrap();
+        };
+        process(896, 1, Path::new("/usr/bin/bash"));
+        process(1032, 896, deniald);
+        process(6437, 6435, deniald); // Privileged settings helper elsewhere.
+        process(938, 896, Path::new("/usr/lib/systemd/systemd"));
+        assert_eq!(compositor_pids(&dir, 896, deniald).unwrap(), vec![1032]);
+        assert_eq!(compositor_pids(&dir, 1032, deniald).unwrap(), vec![1032]);
+        assert!(compositor_pids(&dir, 123, deniald).unwrap().is_empty());
+        process(2000, 896, deniald);
+        assert_eq!(compositor_pids(&dir, 896, deniald).unwrap().len(), 2);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires a running native Denial session and access to its procfs records"]
+    fn running_denial_compositor_is_discoverable() {
+        let (pid, uid, runtime, socket) = compositor().unwrap();
+        assert!(pid > 0 && uid > 0);
+        assert!(Path::new(&runtime).join(socket).exists());
+    }
+
     #[test]
     fn contact_requires_clean_withdrawal() {
         let mut c = Contact::new();
