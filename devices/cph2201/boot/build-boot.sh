@@ -41,6 +41,14 @@ printf '{"release":"%s"}\n' "$release" >"$work/release/manifest.json"
 cp "$RENO_BUILD/.config" "$work/release/artifacts/kernel.config"
 cp "$RENO_BUILD/System.map" "$work/release/artifacts/"
 cp -a "$here/tail" "$work/device"
+if grep -qx CONFIG_TEE_FP=y "$RENO_BUILD/.config"; then
+    for opt in TEE TRUSTONIC_TEE EROFS_FS_ZIP_LZMA; do
+        grep -qx "CONFIG_$opt=y" "$RENO_BUILD/.config"
+    done
+    python3 "$here/add-fingerprint.py" "$work/device"
+    # The signed optical application also has to fit in the 32 MiB boot image.
+    export PHONEWAVE_TAIL_COMPRESSION=lzma
+fi
 # Keep the optional voltage controls with the kernel that provides their ABI.
 install -Dm755 "$RENO_TOOLS/voltage.py" "$work/device/libexec/cph2201-voltage"
 ucm="$here/../../../services/audio/ucm/ucm2"
@@ -99,7 +107,8 @@ bsdtar -xf ".work/arch/pkgs/$regdb" -C "$work" usr/lib/firmware/regulatory.db{,.
 if grep -qx CONFIG_VIDEO_MEDIATEK_MT6885_VENC=y "$RENO_BUILD/.config"; then
     python3 "$RENO_TOOLS/vcu-tools.py" install --firmware-only "$work"
 fi
-cp -a "$fw" "$work/device/firmware"
+mkdir -p "$work/device/firmware"
+cp -a "$fw/." "$work/device/firmware/"
 mkdir -p "$work/root/lib"
 mv "$fw" "$work/root/lib/firmware"
 chmod 755 "$work/root" "$work/device/firmware" "$work/root/lib"
