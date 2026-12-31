@@ -1,10 +1,11 @@
 //! Vulkan compute preview ISP for braun.
 //!
-//! Compiles `preview.wgsl` to SPIR-V once at startup, imports V4L2 capture
+//! Compiles and caches preview variants for fixed sensor layouts, imports V4L2 capture
 //! buffers directly via DMA-BUF (`VK_KHR_external_memory_fd` +
 //! `VK_EXT_external_memory_dma_buf`) when available, and falls back to a
 //! persistent host-visible upload buffer otherwise.
 
+use std::collections::HashMap;
 use std::ffi::{CStr, CString};
 use std::os::fd::RawFd;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -12,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use ash::vk;
 
-use crate::camera::{Camera, Pipeline, SHADING_NODES, turned};
+use crate::camera::{Bayer, Camera, Pipeline, SHADING_NODES, turned};
 use crate::isp::{self, CLIP_RAMP, PREVIEW_CELLS, Rendering, Stats, Tone, ZONES_X, ZONES_Y};
 
 const SHADER_WGSL: &str = include_str!("preview.wgsl");
@@ -67,6 +68,50 @@ fn compile_shader() -> Result<Vec<u32>, String> {
     compile_wgsl(SHADER_WGSL)
 }
 
+// Format, Bayer layout and binning are fixed during a stream. Baking them
+// into the shader lets the GPU compiler remove the unused packed-RAW path,
+// colour-selection branches and dynamic binning loops. No image processing
+// stage or source sample is removed.
+fn compile_preview_shader(
+    mtk: bool,
+    bayer: Bayer,
+    step: usize,
+    rotation: u32,
+    mirror: bool,
+    flags: u32,
+) -> Result<Vec<u32>, String> {
+    let mut source = SHADER_WGSL
+        .replace(
+            "let is_mtk = (flags & 2u) != 0u;",
+            &format!("let is_mtk = {mtk};"),
+        )
+        .replace(
+            "let step = params.dims1.w;",
+            &format!("let step = {step}u;"),
+        );
+    source = source.replace(
+        "let rotation = params.dims2.z;",
+        &format!("let rotation = {rotation}u;"),
+    );
+    for (bit, value) in [
+        (1, mirror),
+        (4, flags & 4 != 0),
+        (8, flags & 8 != 0),
+        (16, flags & 16 != 0),
+        (32, flags & 32 != 0),
+        (64, flags & 64 != 0),
+    ] {
+        source = source.replace(&format!("(flags & {bit}u) != 0u"), &value.to_string());
+    }
+    for (i, lane) in ["x", "y", "z", "w"].into_iter().enumerate() {
+        let (dx, dy) = bayer.cell()[i];
+        source = source
+            .replace(&format!("params.cell_dx.{lane}"), &format!("{dx}u"))
+            .replace(&format!("params.cell_dy.{lane}"), &format!("{dy}u"));
+    }
+    compile_wgsl(&source)
+}
+
 /// Shared Vulkan device and compiled preview compute pipeline.
 pub struct Gpu {
     _entry: ash::Entry,
@@ -79,6 +124,8 @@ pub struct Gpu {
     descriptor_set_layout: vk::DescriptorSetLayout,
     pipeline_layout: vk::PipelineLayout,
     pipeline: vk::Pipeline,
+    preview_pipelines: Mutex<HashMap<u32, vk::Pipeline>>,
+    generic_preview: bool,
     pub(crate) tone_buffer: vk::Buffer,
     tone_memory: vk::DeviceMemory,
     pub(crate) tone_size: vk::DeviceSize,
@@ -298,6 +345,8 @@ impl Gpu {
                 descriptor_set_layout,
                 pipeline_layout,
                 pipeline,
+                preview_pipelines: Mutex::new(HashMap::new()),
+                generic_preview: std::env::var_os("BRAUN_GENERIC_PREVIEW").is_some(),
                 tone_buffer,
                 tone_memory,
                 tone_size: tone_bytes,
@@ -322,6 +371,75 @@ impl Gpu {
 
     pub fn supports_dmabuf(&self) -> bool {
         self.external_memory_fd.is_some()
+    }
+
+    fn preview_pipeline(&self, camera: &Camera, step: usize, flags: u32) -> vk::Pipeline {
+        // Bound the cache. Unusual sizes retain the fully dynamic shader.
+        if self.generic_preview || !(1..=8).contains(&step) {
+            return self.pipeline;
+        }
+        let mtk = matches!(camera.pipeline, Pipeline::MtkSeninf { .. });
+        let key = step as u32
+            | (u32::from(mtk) << 8)
+            | ((camera.bayer as u32) << 9)
+            | ((camera.rotation / 90) << 16)
+            | ((flags & 0x7d) << 20);
+        let mut cache = self
+            .preview_pipelines
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if cache.len() >= 128 && !cache.contains_key(&key) {
+            return self.pipeline;
+        }
+        *cache.entry(key).or_insert_with(|| {
+            let result = (|| -> Result<vk::Pipeline, String> {
+                let words = compile_preview_shader(
+                    mtk,
+                    camera.bayer,
+                    step,
+                    camera.rotation,
+                    camera.mirror,
+                    flags,
+                )?;
+                let info = vk::ShaderModuleCreateInfo::default().code(&words);
+                // SAFETY: Naga has validated the module, and the layout is shared.
+                let module = unsafe { self.device.create_shader_module(&info, None) }
+                    .map_err(|e| format!("preview shader: {e}"))?;
+                let stage = vk::PipelineShaderStageCreateInfo::default()
+                    .stage(vk::ShaderStageFlags::COMPUTE)
+                    .module(module)
+                    .name(c"main");
+                let pipeline = vk::ComputePipelineCreateInfo::default()
+                    .stage(stage)
+                    .layout(self.pipeline_layout);
+                // SAFETY: the module and layout are live. Cache access is serialized.
+                let result = unsafe {
+                    self.device.create_compute_pipelines(
+                        vk::PipelineCache::null(),
+                        &[pipeline],
+                        None,
+                    )
+                };
+                unsafe {
+                    self.device.destroy_shader_module(module, None);
+                }
+                match result {
+                    Ok(pipelines) => Ok(pipelines[0]),
+                    Err((partial, error)) => {
+                        for pipeline in partial {
+                            unsafe {
+                                self.device.destroy_pipeline(pipeline, None);
+                            }
+                        }
+                        Err(format!("preview pipeline: {error}"))
+                    }
+                }
+            })();
+            result.unwrap_or_else(|error| {
+                eprintln!("braun: specialized preview unavailable ({error}), using generic shader");
+                self.pipeline
+            })
+        })
     }
 
     pub(crate) fn photo_pipelines(&self) -> Result<&crate::photo_gpu::PhotoPipelines, String> {
@@ -532,6 +650,7 @@ impl Gpu {
             out_buf,
             history_buf,
             history: None,
+            timing: std::env::var_os("BRAUN_TRACE_TIMING").map(|_| (0, [Duration::ZERO; 3])),
             stats_buf,
             params_buf,
             descriptor_pool,
@@ -694,6 +813,16 @@ impl Drop for Gpu {
             }
             self.device.destroy_buffer(self.tone_buffer, None);
             self.device.free_memory(self.tone_memory, None);
+            for pipeline in self
+                .preview_pipelines
+                .get_mut()
+                .unwrap_or_else(|p| p.into_inner())
+                .values()
+            {
+                if *pipeline != self.pipeline {
+                    self.device.destroy_pipeline(*pipeline, None);
+                }
+            }
             self.device.destroy_pipeline(self.pipeline, None);
             self.device
                 .destroy_pipeline_layout(self.pipeline_layout, None);
@@ -1015,6 +1144,7 @@ pub struct GpuSession {
     out_buf: MappedBuffer,
     history_buf: MappedBuffer,
     history: Option<(HistoryKey, Instant)>,
+    timing: Option<(u32, [Duration; 3])>,
     stats_buf: MappedBuffer,
     params_buf: MappedBuffer,
     descriptor_pool: vk::DescriptorPool,
@@ -1039,6 +1169,7 @@ impl GpuSession {
         zoom: f32,
         exposure_lines: u32,
     ) -> Result<(&[u8], usize, usize, Stats), String> {
+        let timing_start = self.timing.is_some().then(Instant::now);
         let cells_x = camera.width as usize / 2;
         let cells_y = camera.height as usize / 2;
         let (seen_x, seen_y) = isp::cropped(cells_x, cells_y, zoom);
@@ -1192,6 +1323,8 @@ impl GpuSession {
             RawSource::PendingUpload => unreachable!(),
         };
 
+        let pipeline = self.gpu.preview_pipeline(camera, step, flags);
+        let dispatch_start = timing_start.map(|_| Instant::now());
         let device = &self.gpu.device;
         let cb = self.command_buffer;
 
@@ -1221,7 +1354,7 @@ impl GpuSession {
                 &[],
             );
 
-            device.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, self.gpu.pipeline);
+            device.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, pipeline);
             device.cmd_bind_descriptor_sets(
                 cb,
                 vk::PipelineBindPoint::COMPUTE,
@@ -1277,6 +1410,7 @@ impl GpuSession {
         // The fence has completed all per-pixel history stores. The next
         // submission's pre-barrier makes them visible to shader reads.
         self.history = (do_refine && rendering.processing.denoise).then_some((key, now));
+        let readback_start = timing_start.map(|_| Instant::now());
         self.out_buf.invalidate(device)?;
         self.stats_buf.invalidate(device)?;
 
@@ -1310,6 +1444,28 @@ impl GpuSession {
 
         // SAFETY: out_buf is mapped for at least out_bytes and GPU writes are visible.
         let bgra = unsafe { std::slice::from_raw_parts(self.out_buf.ptr, out_bytes) };
+        if let (Some((frames, totals)), Some(start), Some(dispatch), Some(readback)) = (
+            &mut self.timing,
+            timing_start,
+            dispatch_start,
+            readback_start,
+        ) {
+            *frames += 1;
+            totals[0] += dispatch.duration_since(start);
+            totals[1] += readback.duration_since(dispatch);
+            totals[2] += readback.elapsed();
+            if *frames == 60 {
+                eprintln!(
+                    "braun: {} GPU timing over 60 frames, prepare {:.3} ms, dispatch/fence {:.3} ms, readback {:.3} ms",
+                    camera.id,
+                    totals[0].as_secs_f64() * 1000. / 60.,
+                    totals[1].as_secs_f64() * 1000. / 60.,
+                    totals[2].as_secs_f64() * 1000. / 60.
+                );
+                *frames = 0;
+                *totals = [Duration::ZERO; 3];
+            }
+        }
         Ok((bgra, out_width, out_height, stats))
     }
 }
@@ -1586,16 +1742,179 @@ mod tests {
     }
 
     #[test]
+    fn specialized_preview_matches_generic_across_sensor_layouts() {
+        let Some(mut generic) = hardware_gpu() else {
+            return;
+        };
+        std::sync::Arc::get_mut(&mut generic)
+            .unwrap()
+            .generic_preview = true;
+        let Some(mut optimized) = hardware_gpu() else {
+            return;
+        };
+        std::sync::Arc::get_mut(&mut optimized)
+            .unwrap()
+            .generic_preview = false;
+        for mtk in [false, true] {
+            for (i, bayer) in [
+                Bayer::Rggb,
+                Bayer::Bggr,
+                Bayer::Grbg,
+                Bayer::Gbrg,
+                Bayer::Mono,
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                for step in 1..=3 {
+                    let (w, h) = ((step - 1) * 2048 + 132, 98);
+                    let mut cam = test_camera(w, h);
+                    cam.bayer = bayer;
+                    cam.rotation = ((i + step) % 4 * 90) as u32;
+                    cam.mirror = i % 2 == 0;
+                    let packed = noisy_raw(w, h, 22, w / 2);
+                    let (raw, stride) = if mtk {
+                        cam.pipeline = Pipeline::MtkSeninf {
+                            camsv: "test".into(),
+                            video: "test".into(),
+                        };
+                        let mut raw = vec![0u8; w * h * 2];
+                        for y in 0..h {
+                            for x in 0..w {
+                                let off = y * w * 5 / 4 + (x / 4) * 5;
+                                let v = (u16::from(packed[off + x % 4]) << 2)
+                                    | u16::from((packed[off + 4] >> ((x % 4) * 2)) & 3);
+                                let out = (y * w + x) * 2;
+                                raw[out..out + 2].copy_from_slice(&(v << 4).to_le_bytes());
+                            }
+                        }
+                        (raw, w * 2)
+                    } else {
+                        (packed, w * 5 / 4)
+                    };
+                    let mut rendering = Rendering::neutral(&cam.colour);
+                    rendering.processing.centre_meter = i % 2 == 0;
+                    let mut a = generic.open_session(&cam, stride, &[], raw.len()).unwrap();
+                    let mut b = optimized
+                        .open_session(&cam, stride, &[], raw.len())
+                        .unwrap();
+                    let (expected, ew, eh, es) = a
+                        .preview(0, &raw, &cam, &rendering, 4., 1., 1., 100)
+                        .unwrap();
+                    let (actual, aw, ah, as_) = b
+                        .preview(0, &raw, &cam, &rendering, 4., 1., 1., 100)
+                        .unwrap();
+                    assert_eq!((ew, eh), (aw, ah));
+                    let max = expected
+                        .iter()
+                        .zip(actual)
+                        .map(|(&a, &b)| a.abs_diff(b))
+                        .max()
+                        .unwrap();
+                    assert!(
+                        max <= 2,
+                        "specialized pixel mismatch {max}, MTK={mtk}, step={step}, layout={i}"
+                    );
+                    assert!((es.mean - as_.mean).abs() < 0.00001);
+                    assert_eq!(es.high, as_.high);
+                    assert_eq!(es.peak_high, as_.peak_high);
+                }
+            }
+        }
+        assert!(optimized.preview_pipelines.lock().unwrap().len() >= 30);
+    }
+
+    #[test]
+    fn preview_metering_counts_partial_tiles_and_centre_samples() {
+        let Some(gpu) = hardware_gpu() else {
+            return;
+        };
+        let (w, h) = (132, 98);
+        let cam = test_camera(w, h);
+        let raw = noisy_raw(w, h, 5, w / 2);
+        let mut rendering = Rendering::neutral(&cam.colour);
+        rendering.processing.centre_meter = true;
+        rendering.wb = [1.; 3];
+        let mut session = gpu.open_session(&cam, w * 5 / 4, &[], raw.len()).unwrap();
+        session
+            .preview(0, &raw, &cam, &rendering, 1., 1., 1., 100)
+            .unwrap();
+        // GPU has finished and the mapped statistics buffer was invalidated.
+        let stats = unsafe {
+            std::slice::from_raw_parts(session.stats_buf.ptr.cast::<u32>(), super::STATS_U32S)
+        };
+        let (pw, ph) = (w / 2, h / 2);
+        let count = pw.div_ceil(4) * ph.div_ceil(4);
+        assert_eq!(stats[..256].iter().sum::<u32>() as usize, count);
+        let centre_count = (0..ph)
+            .step_by(4)
+            .flat_map(|y| (0..pw).step_by(4).map(move |x| (x, y)))
+            .filter(|&(x, y)| x >= pw / 4 && x < pw - pw / 4 && y >= ph / 4 && y < ph - ph / 4)
+            .count();
+        assert_eq!(
+            stats[super::CENTRE_OFFSET..].iter().sum::<u32>() as usize,
+            centre_count
+        );
+        let mut expected_luma = 0u32;
+        for y in (0..ph).step_by(4) {
+            for x in (0..pw).step_by(4) {
+                let mut sum = [0u32; 4];
+                for (c, (dx, dy)) in cam.bayer.cell().iter().enumerate() {
+                    let sx = x * 2 + dx;
+                    let sy = y * 2 + dy;
+                    let off = sy * w * 5 / 4 + (sx / 4) * 5;
+                    sum[c] = u32::from(raw[off + sx % 4]) * 4
+                        + u32::from((raw[off + 4] >> ((sx % 4) * 2)) & 3);
+                }
+                let r = (sum[0] as f32 - 64.).max(0.) / 959.;
+                let g = ((sum[1] + sum[2]) as f32 * 0.5 - 64.).max(0.) / 959.;
+                let b = (sum[3] as f32 - 64.).max(0.) / 959.;
+                let v = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+                expected_luma += (v * 512. + 0.5) as u32;
+            }
+        }
+        assert_eq!(stats[1024], expected_luma);
+    }
+
+    #[test]
     #[ignore = "explicit hardware timing check"]
     fn preview_hardware_timing() {
         let gpu = hardware_gpu().expect("hardware timing requires a Vulkan GPU");
         let (w, h) = (4624, 3468);
-        let cam = test_camera(w, h);
-        let raw = noisy_raw(w, h, 123, w / 2);
+        let mut cam = test_camera(w, h);
+        cam.bayer = Bayer::Bggr;
+        let packed = noisy_raw(w, h, 123, w / 2);
+        let mtk = std::env::var_os("BRAUN_BENCH_QCOM").is_none();
+        let (raw, stride) = if mtk {
+            cam.pipeline = Pipeline::MtkSeninf {
+                camsv: "test".into(),
+                video: "test".into(),
+            };
+            let mut raw = vec![0u8; w * h * 2];
+            for y in 0..h {
+                for x in 0..w {
+                    let off = y * w * 5 / 4 + (x / 4) * 5;
+                    let value = (u16::from(packed[off + x % 4]) << 2)
+                        | u16::from((packed[off + 4] >> ((x % 4) * 2)) & 3);
+                    let out = (y * w + x) * 2;
+                    raw[out..out + 2].copy_from_slice(&(value << 4).to_le_bytes());
+                }
+            }
+            (raw, w * 2)
+        } else {
+            (packed, w * 5 / 4)
+        };
+        eprintln!("Preview timing MTK={mtk}, input={w}x{h}");
         let mut rendering = Rendering::neutral(&cam.colour);
         rendering.processing.denoise = true;
-        let mut session = gpu.open_session(&cam, w * 5 / 4, &[], raw.len()).unwrap();
-        for temporal in [false, true] {
+        let mut session = gpu.open_session(&cam, stride, &[], raw.len()).unwrap();
+        for mode in ["base", "spatial", "temporal"] {
+            if let Some(timing) = &mut session.timing {
+                *timing = (0, [std::time::Duration::ZERO; 3]);
+            }
+            let temporal = mode == "temporal";
+            rendering.preview_enhance = mode != "base";
+            rendering.processing.denoise = mode != "base";
             let mut times = Vec::new();
             for i in 0..70 {
                 if !temporal {
@@ -1611,7 +1930,7 @@ mod tests {
             }
             times.sort_by(f64::total_cmp);
             eprintln!(
-                "Preview temporal={temporal} median={:.3} ms p95={:.3} ms",
+                "Preview mode={mode} median={:.3} ms p95={:.3} ms",
                 times[30], times[57]
             );
         }
