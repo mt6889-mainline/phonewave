@@ -21,6 +21,39 @@ fn owned<'a>(value: impl Into<Value<'a>>) -> OwnedValue {
 
 #[interface(name = "org.braun.Camera1")]
 impl Service {
+    /// Still modes are exposed only when both the device profile and the
+    /// running sensor driver provide them. Older kernels keep their normal
+    /// photo path after installing newer userspace packages.
+    fn photo_modes(&self, id: &str) -> fdo::Result<Vec<(u32, u32, u32)>> {
+        let cameras = session::cameras(false);
+        let camera = cameras
+            .iter()
+            .find(|camera| camera.id == id)
+            .ok_or_else(|| fdo::Error::InvalidArgs("unknown camera".into()))?;
+        let graph = crate::media::Graph::open(&camera.media)
+            .map_err(|error| fdo::Error::Failed(error.to_string()))?;
+        let sensor = graph
+            .node(&camera.entity)
+            .map_err(|error| fdo::Error::Failed(error.to_string()))?;
+        crate::profile::photo_modes(id)
+            .map(|modes| {
+                modes
+                    .into_iter()
+                    .filter(|mode| {
+                        crate::v4l2::supports_size(
+                            &sensor,
+                            0,
+                            camera.bayer.mbus_code(),
+                            mode.width,
+                            mode.height,
+                        )
+                    })
+                    .map(|mode| (mode.width, mode.height, mode.fps))
+                    .collect()
+            })
+            .map_err(fdo::Error::Failed)
+    }
+
     /// Optional video modes the device has verified. Old clients can keep
     /// using the default photo stream. The sensor driver checks the timing
     /// again when SetStream opens it.

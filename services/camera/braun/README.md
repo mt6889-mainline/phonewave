@@ -260,3 +260,21 @@ and focus settle.
 | `aston` (OnePlus 12R) | IMX890 main with DW9719 focus, S5K3P9 front, both calibrated from the stock tuning; IMX355 ultrawide, untuned |
 | `nx809j` (RedMagic 11 Pro) | OV50E40 main with DW9785 focus, OV50D40 ultrawide, OV02F10 auxiliary, OV16A1Q front; untuned |
 | `liuqin` (Xiaomi Pad 6 Pro) | S5KJN1 main with GT9764 focus, IMX596 front, both calibrated from the stock tuning |
+
+## Full-resolution still modes
+
+PhotoModes(id) lists optional sensor-coordinate (width, height, fps)
+entries from the module's .photo file. An entry is returned only when the
+running sensor driver enumerates that exact frame size. The MT6889 OV64B
+candidate advertises 9248 × 6936 at 15 fps. Its vendor register sequence
+selects on-sensor remosaicing of the four-cell Bayer array. Actual capture
+and colour at this mode still require device validation.
+
+Clients use SetStream and CaptureMode::Fast for a full-resolution shot.
+The service limits capture buffers to 160 MiB and permits one photo larger
+than 24 MP to develop at a time. A large photo releases its demosaicing
+scratch buffers before allocating the second colour buffer. A caller must
+restore its normal stream after using the still mode. The command
+braunctl shot-mode ov64b 9248 6936 15 photo.jpg exercises this path.
+The full-resolution mode has a slower viewfinder and is separate from
+60 fps video.

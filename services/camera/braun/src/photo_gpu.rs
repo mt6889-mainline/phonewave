@@ -1533,7 +1533,6 @@ pub(crate) fn develop_to_rgb_gpu_prepass(
     let bayer_clean = ScopedDevBuf::new(gpu, bayer_bytes)?;
     let green_full = ScopedDevBuf::new(gpu, bayer_bytes)?;
     let ycocg_a = ScopedDevBuf::new(gpu, ycocg_bytes)?;
-    let ycocg_b = ScopedDevBuf::new(gpu, ycocg_bytes)?;
     let luma_ds = ScopedDevBuf::new(gpu, ds_vec2_bytes)?;
     let ltm_hist = ScopedMapBuf::new(
         gpu,
@@ -1681,6 +1680,20 @@ pub(crate) fn develop_to_rgb_gpu_prepass(
         gx,
         gy,
     )?;
+    // At 64 MP the Bayer intermediates total 734 MiB. Finish demosaicing
+    // before allocating the second 489 MiB colour buffer, so they need
+    // not coexist. Normal-size photos retain the existing batch structure.
+    let bayer_scratch = if width * height > 24_000_000 {
+        runner.submit_and_wait()?;
+        drop(hdr_num);
+        drop(bayer_clean);
+        drop(green_full);
+        runner.begin()?;
+        None
+    } else {
+        Some((hdr_num, bayer_clean, green_full))
+    };
+    let ycocg_b = ScopedDevBuf::new(gpu, ycocg_bytes)?;
     runner.barrier();
     if do_denoise {
         runner.dispatch(
@@ -1732,9 +1745,7 @@ pub(crate) fn develop_to_rgb_gpu_prepass(
     runner.submit_and_wait()?;
     let t_batch1 = tb1.elapsed();
     // Free Bayer buffers before allocating final sRGB / output buffers.
-    drop(hdr_num);
-    drop(bayer_clean);
-    drop(green_full);
+    drop(bayer_scratch);
     drop(ycocg_b);
 
     let ltm_params = if do_guided {

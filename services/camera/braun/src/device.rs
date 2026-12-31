@@ -26,6 +26,13 @@ const CSIPHYS: u32 = 8;
 const CSIDS: u32 = 5;
 /// Buffers queued to the video node.
 const BUFFERS: u32 = 4;
+/// Bound contiguous capture memory. Large still modes use fewer buffers,
+/// leaving room for display and other devices in a shared CMA pool.
+const CAPTURE_BUDGET: usize = 160 * 1024 * 1024;
+
+fn capture_buffers(frame_bytes: usize) -> u32 {
+    (CAPTURE_BUDGET / frame_bytes.max(1)).clamp(1, BUFFERS as usize) as u32
+}
 
 /// One mmap'd capture buffer (plus its exported DMA-BUF fd when supported).
 struct Mapping {
@@ -181,14 +188,27 @@ impl Device {
             _align: [],
         };
         ioctl(&video, v4l2::VIDIOC_S_FMT, &mut format)?;
+        if format.pix.width != camera.width
+            || format.pix.height != camera.height
+            || format.pix.pixelformat != pixelformat
+        {
+            return Err(io::Error::other(
+                "video node refused the requested sensor size",
+            ));
+        }
         let plane = format.pix.planes[0];
         let stride = plane.bytesperline as usize;
         if stride < min_stride {
             return Err(io::Error::other("video node refused the raw format"));
         }
+        if plane.sizeimage as usize > CAPTURE_BUDGET {
+            return Err(io::Error::other(
+                "sensor frame exceeds the capture memory budget",
+            ));
+        }
 
         let mut request = RequestBuffers {
-            count: BUFFERS,
+            count: capture_buffers(plane.sizeimage as usize),
             kind: v4l2::BUF_TYPE_VIDEO_CAPTURE_MPLANE,
             memory: v4l2::MEMORY_MMAP,
             flags: req_flags,
@@ -498,5 +518,17 @@ impl Drop for Device {
             ..Default::default()
         };
         let _ = ioctl(&self.video, v4l2::VIDIOC_REQBUFS, &mut request);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn capture_memory_is_bounded_for_full_resolution_stills() {
+        assert_eq!(capture_buffers(4624 * 3468 * 2), 4);
+        assert_eq!(capture_buffers(9248 * 6936 * 2), 1);
+        assert!(capture_buffers(9248 * 6936 * 2) as usize * 9248 * 6936 * 2 <= CAPTURE_BUDGET);
     }
 }

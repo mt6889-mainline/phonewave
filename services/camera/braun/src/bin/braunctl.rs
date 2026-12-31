@@ -20,6 +20,7 @@ const USAGE: &str = "usage:
   braunctl cameras                       the cameras braun offers
   braunctl preview ID FILE               one preview frame, as a PPM
   braunctl shot ID FILE                  a photo, as a JPEG
+  braunctl shot-mode ID WIDTH HEIGHT FPS FILE  a single-frame photo in an explicit sensor mode
   braunctl shot-raw ID JPEG RAW NOTES    a photo plus raw sensor dump and notes
   braunctl develop RAW NOTES OUT [OPTS]  develop a saved raw frame offline
     options: --cpu  --dro  --brighten  --denoise  --npu-denoise  --calibration FILE.toml  --rotation DEG";
@@ -45,8 +46,11 @@ fn main() -> ExitCode {
             stream_args(width, height, rate).and_then(|c| raw_fps(id, c))
         }
         ["preview", id, file] => preview(id, file),
-        ["shot", id, file] => shot(id, file, None),
-        ["shot-raw", id, jpeg, raw, notes] => shot(id, jpeg, Some((raw, notes))),
+        ["shot", id, file] => shot(id, file, None, None),
+        ["shot-mode", id, width, height, rate, file] => {
+            stream_args(width, height, rate).and_then(|mode| shot(id, file, None, Some(mode)))
+        }
+        ["shot-raw", id, jpeg, raw, notes] => shot(id, jpeg, Some((raw, notes)), None),
         ["develop", raw, notes, out, rest @ ..] => develop_offline(raw, notes, out, rest),
         _ => Err(USAGE.to_string()),
     };
@@ -333,8 +337,27 @@ fn preview(id: &str, file: &str) -> Result<(), String> {
     std::fs::write(file, ppm).map_err(|error| format!("{file}: {error}"))
 }
 
-fn shot(id: &str, file: &str, raw_dump: Option<(&str, &str)>) -> Result<(), String> {
+fn shot(
+    id: &str,
+    file: &str,
+    raw_dump: Option<(&str, &str)>,
+    mode: Option<StreamConfig>,
+) -> Result<(), String> {
     let mut session = Session::connect().map_err(|error| format!("braun: {error}"))?;
+    if let Some(mode) = mode {
+        session
+            .send(
+                &Request::SetCapture(braun::proto::CaptureConfig {
+                    mode: braun::proto::CaptureMode::Fast,
+                    ..Default::default()
+                }),
+                &[],
+            )
+            .map_err(|error| error.to_string())?;
+        session
+            .send(&Request::SetStream(Some(mode)), &[])
+            .map_err(|error| error.to_string())?;
+    }
     settled(&mut session, id)?;
     let jpeg = std::fs::File::create(file).map_err(|error| format!("{file}: {error}"))?;
     let started = Instant::now();

@@ -187,4 +187,18 @@ mod tests {
         assert!(blanking(100, 100, 600_000, 1, range).is_err());
         assert!(blanking(100, 0, 600_000, 60, range).is_err());
     }
+
+    #[test]
+    fn full_resolution_uses_fifteen_fps_and_refuses_thirty() {
+        let range = Range {
+            min: 682,
+            max: 1_041_638,
+            step: 2,
+        };
+        assert_eq!(
+            blanking(6936, 10500, 1_200_000_000, 15, range).unwrap(),
+            684
+        );
+        assert!(blanking(6936, 10500, 1_200_000_000, 30, range).is_err());
+    }
 }

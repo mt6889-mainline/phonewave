@@ -74,6 +74,50 @@ const VIDIOC_SUBDEV_S_FMT: libc::c_ulong = iowr(b'V', 5, size_of::<SubdevFormat>
 const SUBDEV_FORMAT_ACTIVE: u32 = 1;
 pub const FIELD_NONE: u32 = 1;
 
+#[repr(C)]
+#[derive(Default)]
+struct SubdevFrameSize {
+    index: u32,
+    pad: u32,
+    code: u32,
+    min_width: u32,
+    max_width: u32,
+    min_height: u32,
+    max_height: u32,
+    which: u32,
+    stream: u32,
+    reserved: [u32; 7],
+}
+
+/// Query a mode without changing the active format or waking a sensor.
+pub fn supports_size(subdev: &File, pad: u32, code: u32, width: u32, height: u32) -> bool {
+    // Sensor mode tables are small. Bound enumeration even for a broken driver.
+    for index in 0..256 {
+        let mut size = SubdevFrameSize {
+            index,
+            pad,
+            code,
+            which: SUBDEV_FORMAT_ACTIVE,
+            ..Default::default()
+        };
+        if ioctl(
+            subdev,
+            iowr(b'V', 74, size_of::<SubdevFrameSize>()),
+            &mut size,
+        )
+        .is_err()
+        {
+            return false;
+        }
+        if (size.min_width..=size.max_width).contains(&width)
+            && (size.min_height..=size.max_height).contains(&height)
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// The active format on `pad` of a subdevice.
 pub fn subdev_format(subdev: &File, pad: u32) -> io::Result<MbusFormat> {
     let mut format = SubdevFormat {
@@ -324,6 +368,7 @@ pub const MEMORY_MMAP: u32 = 1;
 pub const MEMORY_FLAG_NON_COHERENT: u8 = 1;
 
 const _: () = assert!(size_of::<SubdevFormat>() == 88);
+const _: () = assert!(size_of::<SubdevFrameSize>() == 64);
 const _: () = assert!(size_of::<QueryExtCtrl>() == 232);
 const _: () = assert!(size_of::<ExtControl>() == 20);
 const _: () = assert!(size_of::<ExtControls>() == 32);

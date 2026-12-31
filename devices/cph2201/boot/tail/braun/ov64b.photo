@@ -1,0 +1,5 @@
+# Full-resolution sensor output. PhotoModes filters this against the running driver.
+[[modes]]
+width = 9248
+height = 6936
+fps = 15

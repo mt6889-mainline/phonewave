@@ -9,7 +9,7 @@ use std::fs::File;
 use std::io::Write;
 use std::ops::RangeInclusive;
 use std::os::fd::{AsFd, OwnedFd};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -58,6 +58,26 @@ static SESSIONS: AtomicU64 = AtomicU64::new(1);
 static FOUND: Mutex<Option<Arc<Vec<Arc<Camera>>>>> = Mutex::new(None);
 /// Shared Vulkan compute context, initialized once on first camera open.
 static GPU: OnceLock<Option<Arc<Gpu>>> = OnceLock::new();
+static LARGE_PHOTO_BUSY: AtomicBool = AtomicBool::new(false);
+
+/// A full-resolution still keeps hundreds of MiB of raw and ISP data alive
+/// while it develops. Reject another large capture until that data is freed.
+struct LargePhotoGuard;
+
+impl LargePhotoGuard {
+    fn acquire() -> Option<Self> {
+        LARGE_PHOTO_BUSY
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .ok()
+            .map(|_| Self)
+    }
+}
+
+impl Drop for LargePhotoGuard {
+    fn drop(&mut self) {
+        LARGE_PHOTO_BUSY.store(false, Ordering::Release);
+    }
+}
 
 /// Previews on the CPU only, never on Vulkan (braun --cpu); before any
 /// camera opens.
@@ -1603,6 +1623,29 @@ impl Session {
         rendering: &Rendering,
         flash_led: &mut Option<FlashLed>,
     ) -> std::io::Result<()> {
+        let large = u64::from(device.camera.width) * u64::from(device.camera.height) > 24_000_000;
+        if large && self.capture_config.mode != CaptureMode::Fast {
+            tell(
+                &self.socket,
+                &Reply::Failed(
+                    shot,
+                    "high-resolution capture requires the single-frame Fast mode".into(),
+                ),
+            );
+            return Ok(());
+        }
+        let large_photo = if large {
+            let Some(guard) = LargePhotoGuard::acquire() else {
+                tell(
+                    &self.socket,
+                    &Reply::Failed(shot, "a full-resolution photo is still developing".into()),
+                );
+                return Ok(());
+            };
+            Some(guard)
+        } else {
+            None
+        };
         let mut files: Vec<File> = fds.into_iter().map(File::from).collect();
         let (jpeg, dng, raw_dump) = match files.len() {
             0 => {
@@ -1766,6 +1809,7 @@ impl Session {
         };
         let mode = self.capture_config.mode;
         std::thread::spawn(move || {
+            let _large_photo = large_photo;
             let result: Result<(), String> = (|| {
                 if let Some((raw_file, notes_file)) = raw_dump {
                     write_raw_dump(
@@ -1796,6 +1840,7 @@ impl Session {
                     .and_then(|()| dng_out.flush())
                     .map_err(|error| format!("writing DNG: {error}"))?;
                 }
+                drop(raw_frame);
                 photo::develop_with_options(
                     &groups,
                     &camera,
@@ -2177,4 +2222,12 @@ mod burst_tests {
             "flat-blur fallback expected ~{far_peak}, got {found_far}"
         );
     }
+}
+
+#[test]
+fn large_photo_reservation_is_exclusive_and_released_on_drop() {
+    let first = LargePhotoGuard::acquire().unwrap();
+    assert!(LargePhotoGuard::acquire().is_none());
+    drop(first);
+    assert!(LargePhotoGuard::acquire().is_some());
 }

@@ -94,6 +94,20 @@ pub fn video_modes(id: &str) -> Result<Vec<crate::proto::StreamConfig>, String> 
     }
 }
 
+/// Optional full-resolution still timings. Keep these separate from video
+/// because high-resolution modes can have a substantially lower frame rate.
+pub fn photo_modes(id: &str) -> Result<Vec<crate::proto::StreamConfig>, String> {
+    let file = Path::new(id).with_extension("photo");
+    let modes: Option<VideoModes> = calibration_path(&file).map_or(Ok(None), |path| load(&path))?;
+    match modes {
+        Some(modes) => {
+            modes.validate()?;
+            Ok(modes.modes)
+        }
+        None => Ok(Vec::new()),
+    }
+}
+
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Calibration {
@@ -362,7 +376,10 @@ mod tests {
                     continue;
                 }
                 let text = std::fs::read_to_string(&path).unwrap();
-                if path.extension().is_some_and(|ext| ext == "video") {
+                if path
+                    .extension()
+                    .is_some_and(|ext| ext == "video" || ext == "photo")
+                {
                     let modes: super::VideoModes = toml::from_str(&text).unwrap();
                     modes.validate().unwrap();
                     continue;
@@ -422,5 +439,18 @@ mod tests {
             toml::from_str("[[shading]]\nct = 5000\nred = [1.0]\ngreen = [1.0]\nblue = [1.0]\n")
                 .unwrap();
         assert!(calibration.colour().is_err());
+    }
+
+    #[test]
+    fn full_resolution_profile_preserves_the_native_sensor_dimensions() {
+        let modes: super::VideoModes = toml::from_str(include_str!(
+            "../../../../devices/cph2201/boot/tail/braun/ov64b.photo"
+        ))
+        .unwrap();
+        modes.validate().unwrap();
+        assert_eq!(modes.modes.len(), 1);
+        let mode = modes.modes[0];
+        assert_eq!((mode.width, mode.height, mode.fps), (9248, 6936, 15));
+        assert_eq!(u64::from(mode.width) * u64::from(mode.height), 64_144_128);
     }
 }

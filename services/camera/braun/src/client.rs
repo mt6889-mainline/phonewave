@@ -87,6 +87,16 @@ pub fn video_modes(id: &str) -> zbus::Result<Vec<proto::StreamConfig>> {
         .collect())
 }
 
+/// Full-resolution still modes also supported by the running sensor driver.
+pub fn photo_modes(id: &str) -> zbus::Result<Vec<proto::StreamConfig>> {
+    let modes: Vec<(u32, u32, u32)> = proxy()?.call("PhotoModes", &(id,))?;
+    Ok(modes
+        .into_iter()
+        .map(|(width, height, fps)| proto::StreamConfig { width, height, fps })
+        .filter(|mode| mode.valid())
+        .collect())
+}
+
 /// A session with braun.
 pub struct Session {
     socket: OwnedFd,
