@@ -20,6 +20,7 @@ use crate::ois::qsh::Suid;
 
 pub const SENSORS: &str = "/usr/share/braun/sensors";
 pub const CALIBRATION: &str = "/etc/braun";
+pub const DEVICE_CALIBRATION: &str = "/usr/share/braun/calibration";
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -244,6 +245,10 @@ fn calibration_path(file: &Path) -> Option<std::path::PathBuf> {
     let etc = Path::new(CALIBRATION).join(file);
     if etc.exists() {
         return Some(etc);
+    }
+    let installed = Path::new(DEVICE_CALIBRATION).join(file);
+    if installed.exists() {
+        return Some(installed);
     }
     tail_path("braun", file)
 }

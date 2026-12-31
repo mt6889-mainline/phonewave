@@ -32,6 +32,11 @@ An optional `<id>.isp` TOML file alongside the calibration selects image
 processing per module, with the same override rules. Older versions ignore
 it and can still read the colour calibration.
 
+Device packages can install these files under `/usr/share/braun/calibration`.
+The service and command-line tools check `/etc/braun` first, then that
+packaged directory, then the running kernel's boot tail. This keeps manual
+overrides separate from package-owned calibration data.
+
 A camera's id is its driver's name, with the sensor's address after a `-`
 when a phone has two of the same sensor. A camera without a calibration
 file still works, untuned: grey world white balance, the raw colours, no
