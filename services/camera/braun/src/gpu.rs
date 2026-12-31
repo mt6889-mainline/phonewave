@@ -100,6 +100,7 @@ fn compile_preview_shader(
         (16, flags & 16 != 0),
         (32, flags & 32 != 0),
         (64, flags & 64 != 0),
+        (256, flags & 256 != 0),
     ] {
         source = source.replace(&format!("(flags & {bit}u) != 0u"), &value.to_string());
     }
@@ -384,7 +385,7 @@ impl Gpu {
             | (u32::from(mtk) << 8)
             | ((camera.bayer as u32) << 9)
             | ((camera.rotation / 90) << 16)
-            | ((flags & 0x7d) << 20);
+            | ((flags & 0x17d) << 20);
         let mut cache = self
             .preview_pipelines
             .lock()
@@ -494,20 +495,27 @@ impl Gpu {
             true,
         )?;
 
-        let raw_source = self.try_import_dmabufs(dmabufs).unwrap_or_else(|reason| {
-            if self.external_memory_fd.is_some() {
-                eprintln!(
-                    "braun: {}: dmabuf import fell back to upload ({reason})",
-                    camera.id
-                );
-            }
+        let cpu_binner = (crate::preview_bin::supports(camera.width)
+            && matches!(camera.pipeline, Pipeline::MtkSeninf { .. }))
+        .then(crate::preview_bin::Binner::new);
+        let raw_source = if cpu_binner.is_some() {
             RawSource::PendingUpload
-        });
+        } else {
+            self.try_import_dmabufs(dmabufs).unwrap_or_else(|reason| {
+                if self.external_memory_fd.is_some() {
+                    eprintln!(
+                        "braun: {}: dmabuf import fell back to upload ({reason})",
+                        camera.id
+                    );
+                }
+                RawSource::PendingUpload
+            })
+        };
 
         let raw_source = match raw_source {
             RawSource::Dmabuf(imported) => RawSource::Dmabuf(imported),
             RawSource::PendingUpload => {
-                let raw_size = (max_raw_bytes.max(4) + 3) & !3;
+                let raw_size = (max_raw_bytes.max(out_bytes as usize * 4).max(4) + 3) & !3;
                 let upload = MappedBuffer::create(
                     &self.device,
                     &self.memory_properties,
@@ -640,6 +648,11 @@ impl Gpu {
             RawSource::Upload(_) => "upload",
             RawSource::PendingUpload => unreachable!(),
         };
+        let mode = if cpu_binner.is_some() {
+            "CPU binning + Vulkan colour/denoise"
+        } else {
+            mode
+        };
         eprintln!(
             "braun: {}: preview on {} (vulkan {mode})",
             camera.id, self.device_name
@@ -649,9 +662,12 @@ impl Gpu {
             gpu: Arc::clone(self),
             stride,
             raw_source,
+            cpu_binner,
             out_buf,
             history_buf,
             history: None,
+            pending_preview: None,
+            completed_pixels: Vec::new(),
             timing: std::env::var_os("BRAUN_TRACE_TIMING").map(|_| (0, [Duration::ZERO; 3])),
             stats_buf,
             params_buf,
@@ -1138,14 +1154,27 @@ fn temporal_params(gain: f32, digital: f32) -> [f32; 4] {
     ]
 }
 
+#[derive(Clone, Copy)]
+struct PendingPreview {
+    submitted: Instant,
+    geometry: [u32; 8],
+    width: usize,
+    height: usize,
+    out_width: usize,
+    out_height: usize,
+}
+
 /// Per-camera-session Vulkan compute runner.
 pub struct GpuSession {
     gpu: Arc<Gpu>,
     stride: usize,
     raw_source: RawSource,
+    cpu_binner: Option<crate::preview_bin::Binner>,
     out_buf: MappedBuffer,
     history_buf: MappedBuffer,
     history: Option<(HistoryKey, Instant)>,
+    pending_preview: Option<PendingPreview>,
+    completed_pixels: Vec<u8>,
     timing: Option<(u32, [Duration; 3])>,
     stats_buf: MappedBuffer,
     params_buf: MappedBuffer,
@@ -1159,6 +1188,9 @@ pub struct GpuSession {
 impl GpuSession {
     /// Renders `raw_data` (or its imported DMA-BUF at `frame_index`) to the
     /// persistent BGRA output buffer and gathers AE/AWB statistics.
+    /// CPU binning overlaps frame N preparation with frame N-1 on Vulkan.
+    /// Its returned image/statistics pair is one frame behind after warm-up.
+    /// A transform change or pause drains the pipeline before returning.
     #[allow(clippy::too_many_arguments)]
     pub fn preview(
         &mut self,
@@ -1222,6 +1254,7 @@ impl GpuSession {
             && self.history.as_ref().is_some_and(|(previous, time)| {
                 now.duration_since(*time) <= Duration::from_millis(200) && key.compatible(previous)
             });
+        let cpu_binned = self.cpu_binner.is_some() && (1..=4).contains(&step);
         let flags = u32::from(camera.mirror)
             | (u32::from(is_mtk) << 1)
             | (u32::from(has_shading) << 2)
@@ -1229,7 +1262,8 @@ impl GpuSession {
             | (u32::from(do_refine) << 4)
             | (u32::from(rendering.preview_enhance) << 5)
             | (u32::from(matches!(camera.bayer, crate::camera::Bayer::Mono)) << 6)
-            | (u32::from(history_valid) << 7);
+            | (u32::from(history_valid) << 7)
+            | (u32::from(cpu_binned) << 8);
 
         let mut shading = [[1.0f32; 4]; SHADING_NODES];
         if has_shading {
@@ -1290,6 +1324,55 @@ impl GpuSession {
             ltm_base,
         };
 
+        // CPU binning touches its own cached Vec while the preceding frame is
+        // still on the GPU. Wait before changing any shared Vulkan resources.
+        if cpu_binned {
+            self.cpu_binner.as_mut().unwrap().prepare(
+                raw_data,
+                self.stride,
+                first_x,
+                first_y,
+                width,
+                height,
+                step,
+            )?;
+        }
+        let previous = if let Some(pending) = self.pending_preview.take() {
+            // SAFETY: the pending submission owns this fence and these buffers.
+            unsafe {
+                self.gpu
+                    .device
+                    .wait_for_fences(&[self.fence], true, 2_000_000_000)
+            }
+            .map_err(|err| format!("wait previous preview: {err}"))?;
+            if cpu_binned
+                && pending.geometry == key.geometry
+                && now.duration_since(pending.submitted) <= Duration::from_millis(200)
+            {
+                self.out_buf.invalidate(&self.gpu.device)?;
+                self.stats_buf.invalidate(&self.gpu.device)?;
+                let size = pending.out_width * pending.out_height * 4;
+                self.completed_pixels.resize(size, 0);
+                // SAFETY: the fence completed output writes. The owned copy
+                // stays valid while the next frame writes the Vulkan buffer.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        self.out_buf.ptr,
+                        self.completed_pixels.as_mut_ptr(),
+                        size,
+                    );
+                }
+                Some((
+                    pending,
+                    read_preview_stats(&self.stats_buf, pending.width, pending.height),
+                ))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
         // SAFETY: params_buf is mapped and sized to size_of::<Params>().
         unsafe {
             std::ptr::copy_nonoverlapping(
@@ -1312,12 +1395,21 @@ impl GpuSession {
                 .get(frame_index)
                 .ok_or_else(|| format!("frame index {frame_index} out of range"))?,
             RawSource::Upload(upload) => {
-                if raw_data.len() > upload.size as usize {
+                let upload_data = if cpu_binned {
+                    self.cpu_binner.as_ref().unwrap().bytes()
+                } else {
+                    raw_data
+                };
+                if upload_data.len() > upload.size as usize {
                     return Err("raw frame exceeds upload buffer".into());
                 }
                 // SAFETY: upload is mapped and bounds-checked above.
                 unsafe {
-                    std::ptr::copy_nonoverlapping(raw_data.as_ptr(), upload.ptr, raw_data.len());
+                    std::ptr::copy_nonoverlapping(
+                        upload_data.as_ptr(),
+                        upload.ptr,
+                        upload_data.len(),
+                    );
                 }
                 upload.flush(&self.gpu.device)?;
                 self.descriptor_sets[0]
@@ -1406,48 +1498,44 @@ impl GpuSession {
                 .map_err(|err| format!("queue submit: {err}"))?;
             drop(queue);
 
-            device
-                .wait_for_fences(&[self.fence], true, 2_000_000_000)
-                .map_err(|err| format!("wait fence: {err}"))?;
+            // Warm-up and geometry changes return the current frame. Once
+            // primed, the hybrid path returns the preceding completed frame
+            // and overlaps the next CPU preparation with this GPU submission.
+            if previous.is_none() {
+                device
+                    .wait_for_fences(&[self.fence], true, 2_000_000_000)
+                    .map_err(|err| format!("wait fence: {err}"))?;
+            }
         }
 
-        // The fence has completed all per-pixel history stores. The next
-        // submission's pre-barrier makes them visible to shader reads.
-        self.history = (do_refine && rendering.processing.denoise).then_some((key, now));
+        // The next frame waits on this submission before touching history or
+        // upload resources. A geometry change drains it to preserve orientation.
+        self.history = (do_refine && rendering.processing.denoise).then_some((key.clone(), now));
+        self.pending_preview = cpu_binned.then_some(PendingPreview {
+            submitted: now,
+            geometry: key.geometry,
+            width,
+            height,
+            out_width,
+            out_height,
+        });
         let readback_start = timing_start.map(|_| Instant::now());
-        self.out_buf.invalidate(device)?;
-        self.stats_buf.invalidate(device)?;
-
-        // SAFETY: stats_buf is 4-byte aligned (Vulkan allocation) and holds STATS_U32S u32s.
-        let stats_raw =
-            unsafe { std::slice::from_raw_parts(self.stats_buf.ptr.cast::<u32>(), STATS_U32S) };
-        let mut histogram = [0u32; 256];
-        histogram.copy_from_slice(&stats_raw[..256]);
-        let zone_count = ZONES_X * ZONES_Y;
-        let mut zones = Vec::with_capacity(zone_count);
-        let mut counts = Vec::with_capacity(zone_count);
-        for z in 0..zone_count {
-            let base = 256 + z * 4;
-            zones.push([
-                stats_raw[base] as f64 / 65536.0,
-                stats_raw[base + 1] as f64 / 65536.0,
-                stats_raw[base + 2] as f64 / 65536.0,
-            ]);
-            counts.push(stats_raw[base + 3]);
-        }
-        let luminance = stats_raw[256 + zone_count * 4] as f64 / 512.0;
-        let stats_cells = (width.div_ceil(4) * height.div_ceil(4)) as u32;
-        let stats = isp::stats_from_raw(
-            &histogram,
-            zones,
-            counts,
-            luminance,
-            stats_cells,
-            stats_raw[CENTRE_OFFSET..].try_into().unwrap(),
-        );
-
-        // SAFETY: out_buf is mapped for at least out_bytes and GPU writes are visible.
-        let bgra = unsafe { std::slice::from_raw_parts(self.out_buf.ptr, out_bytes) };
+        let (bgra, out_width, out_height, stats) = if let Some((pending, stats)) = previous {
+            (
+                self.completed_pixels.as_slice(),
+                pending.out_width,
+                pending.out_height,
+                stats,
+            )
+        } else {
+            self.out_buf.invalidate(device)?;
+            self.stats_buf.invalidate(device)?;
+            let stats = read_preview_stats(&self.stats_buf, width, height);
+            // SAFETY: this call waited for its submission above. No GPU writes
+            // run until the caller releases the borrow at the next preview call.
+            let bgra = unsafe { std::slice::from_raw_parts(self.out_buf.ptr, out_bytes) };
+            (bgra, out_width, out_height, stats)
+        };
         if let (Some((frames, totals)), Some(start), Some(dispatch), Some(readback)) = (
             &mut self.timing,
             timing_start,
@@ -1459,8 +1547,13 @@ impl GpuSession {
             totals[1] += readback.duration_since(dispatch);
             totals[2] += readback.elapsed();
             if *frames == 60 {
+                let label = if cpu_binned {
+                    "CPU/GPU pipeline timing (prepare/wait, submit, readback)"
+                } else {
+                    "GPU timing (prepare, dispatch/fence, readback)"
+                };
                 eprintln!(
-                    "braun: {} GPU timing over 60 frames, prepare {:.3} ms, dispatch/fence {:.3} ms, readback {:.3} ms",
+                    "braun: {} {label} over 60 frames: {:.3} ms, {:.3} ms, {:.3} ms",
                     camera.id,
                     totals[0].as_secs_f64() * 1000. / 60.,
                     totals[1].as_secs_f64() * 1000. / 60.,
@@ -1472,6 +1565,35 @@ impl GpuSession {
         }
         Ok((bgra, out_width, out_height, stats))
     }
+}
+
+fn read_preview_stats(buffer: &MappedBuffer, width: usize, height: usize) -> Stats {
+    // SAFETY: stats_buf is 4-byte aligned (Vulkan allocation) and holds STATS_U32S u32s.
+    let stats_raw = unsafe { std::slice::from_raw_parts(buffer.ptr.cast::<u32>(), STATS_U32S) };
+    let mut histogram = [0u32; 256];
+    histogram.copy_from_slice(&stats_raw[..256]);
+    let zone_count = ZONES_X * ZONES_Y;
+    let mut zones = Vec::with_capacity(zone_count);
+    let mut counts = Vec::with_capacity(zone_count);
+    for z in 0..zone_count {
+        let base = 256 + z * 4;
+        zones.push([
+            stats_raw[base] as f64 / 65536.0,
+            stats_raw[base + 1] as f64 / 65536.0,
+            stats_raw[base + 2] as f64 / 65536.0,
+        ]);
+        counts.push(stats_raw[base + 3]);
+    }
+    let luminance = stats_raw[256 + zone_count * 4] as f64 / 512.0;
+    let stats_cells = (width.div_ceil(4) * height.div_ceil(4)) as u32;
+    isp::stats_from_raw(
+        &histogram,
+        zones,
+        counts,
+        luminance,
+        stats_cells,
+        stats_raw[CENTRE_OFFSET..].try_into().unwrap(),
+    )
 }
 
 impl Drop for GpuSession {
@@ -1770,7 +1892,7 @@ mod tests {
             .into_iter()
             .enumerate()
             {
-                for step in 1..=3 {
+                for step in 1..=4 {
                     let (w, h) = ((step - 1) * 2048 + 132, 600);
                     let mut cam = test_camera(w, h);
                     cam.bayer = bayer;
@@ -1822,10 +1944,127 @@ mod tests {
                     assert!((es.mean - as_.mean).abs() < 0.00001);
                     assert_eq!(es.high, as_.high);
                     assert_eq!(es.peak_high, as_.peak_high);
+                    if mtk && step >= 2 {
+                        let mut cpu = optimized
+                            .open_session(&cam, stride, &[], raw.len())
+                            .unwrap();
+                        cpu.cpu_binner = Some(crate::preview_bin::Binner::new());
+                        let (pixels, cw, ch, cs) = cpu
+                            .preview(0, &raw, &cam, &rendering, 4., 1., 1., 100)
+                            .unwrap();
+                        assert_eq!((aw, ah), (cw, ch));
+                        let error = actual
+                            .iter()
+                            .zip(pixels)
+                            .map(|(&a, &b)| a.abs_diff(b))
+                            .max()
+                            .unwrap();
+                        assert!(
+                            error <= 2,
+                            "CPU binning mismatch {error}, step={step}, layout={i}"
+                        );
+                        assert!((as_.mean - cs.mean).abs() < 0.00001);
+                        assert_eq!(as_.high, cs.high);
+                        assert_eq!(as_.peak_high, cs.peak_high);
+                    }
                 }
             }
         }
-        assert!(optimized.preview_pipelines.lock().unwrap().len() >= 30);
+        assert!(optimized.preview_pipelines.lock().unwrap().len() >= 40);
+    }
+
+    #[test]
+    fn cpu_gpu_pipeline_preserves_frames_and_drains_transform_changes() {
+        let Some(gpu) = hardware_gpu() else { return };
+        let (w, h) = (2248, 192);
+        let mut cam = test_camera(w, h);
+        cam.pipeline = Pipeline::MtkSeninf {
+            camsv: "test".into(),
+            video: "test".into(),
+        };
+        let raw_frame = |seed| {
+            let packed = noisy_raw(w, h, seed, w / 2);
+            let mut raw = vec![0u8; w * h * 2];
+            for y in 0..h {
+                for x in 0..w {
+                    let off = y * w * 5 / 4 + x / 4 * 5;
+                    let v = u16::from(packed[off + x % 4]) * 4
+                        + u16::from((packed[off + 4] >> ((x % 4) * 2)) & 3);
+                    raw[(y * w + x) * 2..][..2].copy_from_slice(&(v << 4).to_le_bytes());
+                }
+            }
+            raw
+        };
+        let mut reference = gpu.open_session(&cam, w * 2, &[], w * h * 2).unwrap();
+        reference.cpu_binner = None;
+        let mut pipeline = gpu.open_session(&cam, w * 2, &[], w * h * 2).unwrap();
+        pipeline.cpu_binner = Some(crate::preview_bin::Binner::new());
+        let mut rendering = Rendering::neutral(&cam.colour);
+        rendering.processing.denoise = true;
+        let mut previous = Vec::new();
+        for i in 0..6 {
+            let raw = raw_frame(10 + i);
+            let expected = reference
+                .preview(0, &raw, &cam, &rendering, 8., 1., 1., 100)
+                .unwrap()
+                .0
+                .to_vec();
+            let actual = pipeline
+                .preview(0, &raw, &cam, &rendering, 8., 1., 1., 100)
+                .unwrap()
+                .0;
+            let target = if i == 0 { &expected } else { &previous };
+            assert_eq!(actual.len(), target.len());
+            let max = actual
+                .iter()
+                .zip(target)
+                .map(|(&a, &b)| a.abs_diff(b))
+                .max()
+                .unwrap();
+            assert!(max <= 2, "pipelined frame mismatch {max} at frame {i}");
+            previous = expected;
+        }
+        // A pause must not return an old viewfinder image after a photo.
+        std::thread::sleep(std::time::Duration::from_millis(210));
+        let raw = raw_frame(93);
+        let expected = reference
+            .preview(0, &raw, &cam, &rendering, 8., 1., 1., 100)
+            .unwrap()
+            .0
+            .to_vec();
+        let actual = pipeline
+            .preview(0, &raw, &cam, &rendering, 8., 1., 1., 100)
+            .unwrap()
+            .0;
+        assert_eq!(actual.len(), expected.len());
+        assert!(
+            actual
+                .iter()
+                .zip(&expected)
+                .all(|(&a, &b)| a.abs_diff(b) <= 2)
+        );
+        for (rotation, zoom) in [(180, 1.), (270, 1.), (270, 2.), (90, 1.)] {
+            cam.rotation = rotation;
+            let raw = raw_frame(123);
+            let (pixels, ew, eh, _) = reference
+                .preview(0, &raw, &cam, &rendering, 8., 1., zoom, 100)
+                .unwrap();
+            let expected = pixels.to_vec();
+            let (actual, aw, ah, _) = pipeline
+                .preview(0, &raw, &cam, &rendering, 8., 1., zoom, 100)
+                .unwrap();
+            assert_eq!((aw, ah), (ew, eh));
+            let max = actual
+                .iter()
+                .zip(&expected)
+                .map(|(&a, &b)| a.abs_diff(b))
+                .max()
+                .unwrap();
+            assert!(
+                max <= 2,
+                "transform retained an old frame, rotation={rotation}, zoom={zoom}, error={max}"
+            );
+        }
     }
 
     #[test]

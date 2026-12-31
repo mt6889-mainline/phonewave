@@ -13,7 +13,7 @@ struct Params {
     // flags: bit 0 = mirror, bit 1 = is_mtk, bit 2 = has_shading,
     //        bit 3 = centre meter, bit 4 = refine (denoise/CAS/shadow floor),
     //        bit 5 = photo-parity display lift + temporal LTM, bit 6 = monochrome,
-    //        bit 7 = temporal denoise history is valid
+    //        bit 7 = temporal denoise history is valid, bit 8 = exact CPU bins
     dims2: vec4<u32>,
     // Bayer cell offsets for [R, G1, G2, B]
     cell_dx: vec4<u32>,
@@ -252,12 +252,34 @@ fn main(
         // so a clipped cell still rolls off.
         var sum = vec4<f32>(0.0);
         var peak = vec4<f32>(0.0);
+        if (flags & 256u) != 0u {
+            // Four packed u32s per output pixel, in sensor Bayer order.
+            // Sums retain fractional averages and peaks retain highlight rolloff.
+            let base = (y * width + x) * 4u;
+            let s0 = raw_words[base];
+            let s1 = raw_words[base + 1u];
+            let p0 = raw_words[base + 2u];
+            let p1 = raw_words[base + 3u];
+            let sums = vec4<f32>(f32(s0 & 65535u), f32(s0 >> 16u), f32(s1 & 65535u), f32(s1 >> 16u));
+            let peaks = vec4<f32>(f32(p0 & 65535u), f32(p0 >> 16u), f32(p1 & 65535u), f32(p1 >> 16u));
+            sum = vec4<f32>(
+                pick4(sums.x, sums.y, sums.z, sums.w, params.cell_dx.x, params.cell_dy.x),
+                pick4(sums.x, sums.y, sums.z, sums.w, params.cell_dx.y, params.cell_dy.y),
+                pick4(sums.x, sums.y, sums.z, sums.w, params.cell_dx.z, params.cell_dy.z),
+                pick4(sums.x, sums.y, sums.z, sums.w, params.cell_dx.w, params.cell_dy.w));
+            peak = vec4<f32>(
+                pick4(peaks.x, peaks.y, peaks.z, peaks.w, params.cell_dx.x, params.cell_dy.x),
+                pick4(peaks.x, peaks.y, peaks.z, peaks.w, params.cell_dx.y, params.cell_dy.y),
+                pick4(peaks.x, peaks.y, peaks.z, peaks.w, params.cell_dx.z, params.cell_dy.z),
+                pick4(peaks.x, peaks.y, peaks.z, peaks.w, params.cell_dx.w, params.cell_dy.w));
+        } else {
         for (var j = 0u; j < step; j = j + 1u) {
             for (var i = 0u; i < step; i = i + 1u) {
                 let c = read_cell(cell_x + i, cell_y + j, stride, is_mtk);
                 sum = sum + c;
                 peak = max(peak, c);
             }
+        }
         }
         var avg = sum / f32(step * step);
         if (flags & 64u) != 0u {

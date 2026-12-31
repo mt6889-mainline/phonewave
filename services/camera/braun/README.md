@@ -306,3 +306,26 @@ selects the generic shader for comparisons. GPU dispatches use bands of
 jobs. All bands retain the full sample coverage and processing stages.
 BRAUN_TRACE_TIMING=1 also reports average parameter/upload preparation,
 dispatch/fence and readback times without logging any image content.
+
+## CPU and Vulkan work sharing
+
+BRAUN_PREVIEW_CPU_BINNING=1 enables a MediaTek unpacked-RAW path that
+prepares exact Bayer sums and clipping peaks on at most two CPU workers.
+Advanced SIMD handles 2x2, 3x3 and 4x4 binning on AArch64. Vulkan retains
+shading, colour, tone, spatial and temporal denoising. Cropped 1x1 views
+of those modes keep the same CPU handoff. Other raw formats, small native
+modes and larger binning sizes retain the existing Vulkan DMA-BUF path.
+Source sample coverage and output resolution stay unchanged.
+
+The workers use two allowed performance cores when Linux exposes CPU
+capacity information. Other camera threads keep their original affinity.
+Capture uses cacheable mappings with normal V4L2 cache synchronization.
+CPU preparation overlaps the preceding frame's Vulkan work. Once primed,
+this adds one frame of preview latency. Geometry changes and pauses over
+200 ms drain the pipeline. The Vulkan fence protects every reuse of the
+upload, parameter, statistics and output buffers. Closing a session waits
+for pending GPU work before releasing its resources.
+
+BRAUN_TRACE_TIMING=1 labels hybrid timing separately. Its prepare/wait
+measurement includes CPU binning and waiting for the preceding frame,
+and submit time does not measure asynchronous GPU execution.

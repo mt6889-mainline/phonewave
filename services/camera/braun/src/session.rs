@@ -999,7 +999,11 @@ impl Session {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let camera = find(id).ok_or_else(|| format!("no camera {id}"))?;
         let gpu = gpu();
-        let gpu_dmabuf = gpu.as_ref().is_some_and(|gpu| gpu.supports_dmabuf());
+        // CPU binning needs cacheable capture mappings and DQBUF cache sync.
+        let stream_width = self.stream_config.map_or(camera.width, |mode| mode.width);
+        let cpu_binning = matches!(camera.pipeline, camera::Pipeline::MtkSeninf { .. })
+            && crate::preview_bin::supports(stream_width);
+        let gpu_dmabuf = gpu.as_ref().is_some_and(|gpu| gpu.supports_dmabuf()) && !cpu_binning;
         let mut device = Device::open_mode(camera.clone(), gpu_dmabuf, self.stream_config)
             .map_err(|error| format!("{}: {error}", camera.name))?;
         let camera = device.camera.clone();
