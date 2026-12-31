@@ -1,0 +1,5 @@
+# Reduced sensor mode. The full-resolution photo mode is limited to 30 fps.
+[[modes]]
+width = 2304
+height = 1296
+fps = 60
