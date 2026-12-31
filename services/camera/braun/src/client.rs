@@ -97,10 +97,16 @@ pub struct Session {
 impl Session {
     pub fn connect() -> zbus::Result<Self> {
         let socket: zbus::zvariant::OwnedFd = proxy()?.call("Connect", &())?;
-        Ok(Self {
-            socket: socket.into(),
+        Ok(Self::from_socket(socket.into()))
+    }
+
+    /// Adopt a connected session socket, as returned by the service's
+    /// Connect method. The session owns the socket and its frame mappings.
+    pub fn from_socket(socket: OwnedFd) -> Self {
+        Self {
+            socket,
             frames: None,
-        })
+        }
     }
 
     /// The socket, to wait on for the next reply.
