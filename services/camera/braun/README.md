@@ -77,6 +77,33 @@ green = [...]
 blue = [...]
 ```
 
+## Sensor frame rates
+
+`VideoModes(id)` returns the device-verified `(width, height, fps)` tuples
+from `braun/<id>.video`, with an `/etc/braun/<id>.video` override. Dimensions
+are in sensor coordinates before mount correction. A file can contain
+`modes = [{ width = 2304, height = 1296, fps = 60 }]`. Older services ignore
+this separate file and keep reading their colour calibration.
+
+A client sends `Request::SetStream(Some(StreamConfig { width, height, fps }))`
+before opening, or to reopen its active camera at that mode. `None` restores
+the default photo stream. Clients should select from `VideoModes` and handle
+an older service without that method. The driver must accept the exact size
+and have sufficient pixel rate and vertical blanking range. Unsupported
+requests fail instead of silently changing the requested frame rate.
+
+Timing and exposure limits are recalculated for the selected mode. On close
+or setup failure, a guard restores the previous sensor size, blanking and
+exposure after capture stops and its buffers are released. The setting is
+local to the client and is never persisted across boots. Noise reduction
+and colour processing remain enabled at high frame rates.
+
+`braunctl fps ov64b 2304 1296 60` measures processed frame delivery.
+`braunctl raw-fps ov64b 2304 1296 60` measures capture delivery without
+processing and also reports kernel sequence gaps. Close other camera apps
+first. `BRAUN_TRACE_TIMING=1` enables optional aggregate timing logs in the
+daemon without saving images.
+
 ## Preview
 
 A device can put `steinerd` in the tail's `braun/orientation` to turn the

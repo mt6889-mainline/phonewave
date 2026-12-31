@@ -21,6 +21,23 @@ fn owned<'a>(value: impl Into<Value<'a>>) -> OwnedValue {
 
 #[interface(name = "org.braun.Camera1")]
 impl Service {
+    /// Optional video modes the device has verified. Old clients can keep
+    /// using the default photo stream. The sensor driver checks the timing
+    /// again when SetStream opens it.
+    fn video_modes(&self, id: &str) -> fdo::Result<Vec<(u32, u32, u32)>> {
+        if !session::cameras(false).iter().any(|camera| camera.id == id) {
+            return Err(fdo::Error::InvalidArgs("unknown camera".into()));
+        }
+        crate::profile::video_modes(id)
+            .map(|modes| {
+                modes
+                    .into_iter()
+                    .map(|mode| (mode.width, mode.height, mode.fps))
+                    .collect()
+            })
+            .map_err(fdo::Error::Failed)
+    }
+
     /// A session socket: the other end is served on a thread of its own
     /// until the client closes it.
     async fn connect(

@@ -159,6 +159,23 @@ pub struct Telemetry {
     pub low_light: bool,
 }
 
+/// A sensor mode and target rate, used for this client's stream only.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "service", derive(serde::Deserialize))]
+#[cfg_attr(feature = "service", serde(deny_unknown_fields))]
+pub struct StreamConfig {
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
+}
+impl StreamConfig {
+    pub fn valid(self) -> bool {
+        (1..=16384).contains(&self.width)
+            && (1..=16384).contains(&self.height)
+            && (1..=240).contains(&self.fps)
+    }
+}
+
 /// What a client asks.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Request {
@@ -204,6 +221,8 @@ pub enum Request {
     SetCapture(CaptureConfig),
     /// Control how the preview and captured photos follow device rotation.
     SetOrientation(OrientationMode),
+    /// Select stream size and sensor rate, or restore the native photo mode.
+    SetStream(Option<StreamConfig>),
 }
 
 /// What braun says.
@@ -413,6 +432,15 @@ impl Request {
                     NpuDenoise::On => 2,
                 });
             }
+            Request::SetStream(config) => {
+                out.push(15);
+                out.push(u8::from(config.is_some()));
+                if let Some(config) = config {
+                    out.extend_from_slice(&config.width.to_le_bytes());
+                    out.extend_from_slice(&config.height.to_le_bytes());
+                    out.extend_from_slice(&config.fps.to_le_bytes());
+                }
+            }
             Request::SetOrientation(mode) => {
                 out.push(14);
                 match mode {
@@ -561,6 +589,21 @@ impl Request {
                 };
                 Request::SetOrientation(mode)
             }
+            15 => Request::SetStream(match reader.u8()? {
+                0 if reader.0.is_empty() => None,
+                1 => {
+                    let config = StreamConfig {
+                        width: reader.u32()?,
+                        height: reader.u32()?,
+                        fps: reader.u32()?,
+                    };
+                    if !config.valid() || !reader.0.is_empty() {
+                        return None;
+                    }
+                    Some(config)
+                }
+                _ => return None,
+            }),
             _ => return None,
         })
     }
@@ -907,8 +950,55 @@ mod tests {
 
     use super::{
         CaptureConfig, CaptureMode, FlashMode, FocusMode, GpsTag, NpuDenoise, OrientationMode,
-        Reply, Request, Shared, Telemetry, WbMode, pair, recv, send,
+        Reply, Request, Shared, StreamConfig, Telemetry, WbMode, pair, recv, send,
     };
+
+    #[test]
+    fn stream_requests_validate_size_rate_and_packet_length() {
+        for config in [
+            StreamConfig {
+                width: 0,
+                height: 1296,
+                fps: 60,
+            },
+            StreamConfig {
+                width: 2304,
+                height: 0,
+                fps: 60,
+            },
+            StreamConfig {
+                width: 2304,
+                height: 1296,
+                fps: 0,
+            },
+            StreamConfig {
+                width: 2304,
+                height: 1296,
+                fps: 241,
+            },
+            StreamConfig {
+                width: u32::MAX,
+                height: 1296,
+                fps: 60,
+            },
+        ] {
+            assert!(Request::decode(&Request::SetStream(Some(config)).encode()).is_none());
+        }
+        let message = Request::SetStream(Some(StreamConfig {
+            width: 2304,
+            height: 1296,
+            fps: 60,
+        }))
+        .encode();
+        for length in 0..message.len() {
+            assert!(Request::decode(&message[..length]).is_none());
+        }
+        let mut extra = message;
+        extra.push(0);
+        assert!(Request::decode(&extra).is_none());
+        assert!(Request::decode(&[15, 2]).is_none());
+        assert!(Request::decode(&[15, 0, 0]).is_none());
+    }
 
     #[test]
     fn messages_round_trip() {
@@ -1000,6 +1090,12 @@ mod tests {
                 brighten_low_light: true,
                 npu_denoise: NpuDenoise::On,
             }),
+            Request::SetStream(None),
+            Request::SetStream(Some(StreamConfig {
+                width: 2304,
+                height: 1296,
+                fps: 60,
+            })),
             Request::SetOrientation(OrientationMode::Device),
             Request::SetOrientation(OrientationMode::FixedPreview { device_turn: 0 }),
             Request::SetOrientation(OrientationMode::FixedPreview { device_turn: 90 }),

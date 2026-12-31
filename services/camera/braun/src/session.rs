@@ -153,6 +153,7 @@ pub fn start(socket: OwnedFd) -> std::io::Result<()> {
         focus_mode: FocusMode::Auto,
         capture_config: CaptureConfig::default(),
         orientation: OrientationMode::Device,
+        stream_config: None,
     };
     std::thread::Builder::new()
         .name(format!("session {}", session.id))
@@ -897,6 +898,7 @@ struct Session {
     focus_mode: FocusMode,
     capture_config: CaptureConfig,
     orientation: OrientationMode,
+    stream_config: Option<crate::proto::StreamConfig>,
 }
 
 /// Sends `reply` on `socket`; a client that left hears nothing.
@@ -958,6 +960,7 @@ impl Session {
                 Request::SetFocusMode(mode) => self.focus_mode = mode,
                 Request::SetCapture(config) => self.capture_config = config,
                 Request::SetOrientation(mode) => self.orientation = mode,
+                Request::SetStream(config) => self.stream_config = config,
                 Request::Shoot(shot, _) => tell(
                     &self.socket,
                     &Reply::Failed(shot, "no camera is open".into()),
@@ -975,10 +978,12 @@ impl Session {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let camera = find(id).ok_or_else(|| format!("no camera {id}"))?;
-        let failed = |error: std::io::Error| format!("{}: {error}", camera.name);
         let gpu = gpu();
         let gpu_dmabuf = gpu.as_ref().is_some_and(|gpu| gpu.supports_dmabuf());
-        let mut device = Device::open(camera.clone(), gpu_dmabuf).map_err(failed)?;
+        let mut device = Device::open_mode(camera.clone(), gpu_dmabuf, self.stream_config)
+            .map_err(|error| format!("{}: {error}", camera.name))?;
+        let camera = device.camera.clone();
+        let failed = |error: std::io::Error| format!("{}: {error}", camera.name);
         let mut gpu_session = gpu.as_ref().and_then(|gpu| {
             match gpu.open_session(
                 &camera,
@@ -1070,6 +1075,10 @@ impl Session {
         let mut af_tap_at: Option<Instant> = None;
         let mut last_high: f32 = 0.0;
         let mut last_demand: f32 = 1.0;
+        let trace_timing = std::env::var_os("BRAUN_TRACE_TIMING").is_some();
+        let mut timing_frames = 0u32;
+        let mut capture_time = Duration::ZERO;
+        let mut render_time = Duration::ZERO;
         loop {
             if WANTED.load(Ordering::SeqCst) != self.id {
                 tell(
@@ -1294,6 +1303,12 @@ impl Session {
                     Request::SetOrientation(mode) => {
                         self.orientation = mode;
                     }
+                    Request::SetStream(config) => {
+                        if self.stream_config != config {
+                            self.stream_config = config;
+                            return Ok(Stop::Open(id.to_owned()));
+                        }
+                    }
                 }
             }
             // A photo waits for the focus sweep: it is taken at the lens's
@@ -1321,7 +1336,12 @@ impl Session {
                 }
             }
 
+            let capture_start = trace_timing.then(Instant::now);
             let frame = device.latest_frame().map_err(failed)?;
+            if let Some(start) = capture_start {
+                capture_time += start.elapsed();
+            }
+            let render_start = trace_timing.then(Instant::now);
             let mut cpu_preview = None;
             let (bgra, pw, ph, stats) = if let Some(gs) = &mut gpu_session {
                 match gs.preview(
@@ -1371,6 +1391,22 @@ impl Session {
                 (preview.bgra.as_slice(), w, h, stats)
             };
 
+            if let Some(start) = render_start {
+                render_time += start.elapsed();
+                timing_frames += 1;
+                if timing_frames == 120 {
+                    eprintln!(
+                        "braun: {} timing over 120 frames, capture {:.3} ms, render {:.3} ms, kernel sequence {}",
+                        camera.id,
+                        capture_time.as_secs_f64() * 1000. / 120.,
+                        render_time.as_secs_f64() * 1000. / 120.,
+                        frame.sequence
+                    );
+                    timing_frames = 0;
+                    capture_time = Duration::ZERO;
+                    render_time = Duration::ZERO;
+                }
+            }
             last_high = stats.peak_high;
             let spot_luma = self
                 .meter_point

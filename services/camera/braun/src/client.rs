@@ -76,6 +76,17 @@ pub fn cameras() -> zbus::Result<Vec<Info>> {
         .collect())
 }
 
+/// Optional device-verified sensor modes. An older service may return
+/// UnknownMethod, in which case clients should keep the normal stream.
+pub fn video_modes(id: &str) -> zbus::Result<Vec<proto::StreamConfig>> {
+    let modes: Vec<(u32, u32, u32)> = proxy()?.call("VideoModes", &(id,))?;
+    Ok(modes
+        .into_iter()
+        .map(|(width, height, fps)| proto::StreamConfig { width, height, fps })
+        .filter(|mode| mode.valid())
+        .collect())
+}
+
 /// A session with braun.
 pub struct Session {
     socket: OwnedFd,

@@ -11,11 +11,12 @@ use braun::gpu::Gpu;
 use braun::isp::{self, Rendering};
 use braun::photo::{self, DevelopOptions, Group};
 use braun::profile;
-use braun::proto::{NpuDenoise, Reply, Request};
+use braun::proto::{NpuDenoise, Reply, Request, StreamConfig};
 
 const USAGE: &str = "usage:
   braunctl list                          the cameras, found here without the daemon
-  braunctl fps ID                       measure steady preview delivery without saving frames
+  braunctl fps ID [WIDTH HEIGHT FPS]    measure processed preview delivery without saving frames
+  braunctl raw-fps ID WIDTH HEIGHT FPS  measure sensor capture without processing or saving frames
   braunctl cameras                       the cameras braun offers
   braunctl preview ID FILE               one preview frame, as a PPM
   braunctl shot ID FILE                  a photo, as a JPEG
@@ -36,7 +37,13 @@ fn main() -> ExitCode {
             Ok(())
         }
         ["cameras"] => cameras(),
-        ["fps", id] => fps(id),
+        ["fps", id] => fps(id, None),
+        ["fps", id, width, height, rate] => {
+            stream_args(width, height, rate).and_then(|c| fps(id, Some(c)))
+        }
+        ["raw-fps", id, width, height, rate] => {
+            stream_args(width, height, rate).and_then(|c| raw_fps(id, c))
+        }
         ["preview", id, file] => preview(id, file),
         ["shot", id, file] => shot(id, file, None),
         ["shot-raw", id, jpeg, raw, notes] => shot(id, jpeg, Some((raw, notes))),
@@ -199,8 +206,76 @@ fn settled(session: &mut Session, id: &str) -> Result<(Vec<u8>, u32, u32), Strin
     }
 }
 
-fn fps(id: &str) -> Result<(), String> {
+fn stream_args(width: &str, height: &str, rate: &str) -> Result<StreamConfig, String> {
+    let number = |text: &str| {
+        text.parse::<u32>()
+            .map_err(|_| "stream dimensions and FPS must be positive integers".to_string())
+    };
+    let config = StreamConfig {
+        width: number(width)?,
+        height: number(height)?,
+        fps: number(rate)?,
+    };
+    if !config.valid() {
+        return Err("stream size or frame rate is out of range".into());
+    }
+    Ok(config)
+}
+
+fn raw_fps(id: &str, config: StreamConfig) -> Result<(), String> {
+    let camera = camera::discover()
+        .cameras
+        .into_iter()
+        .find(|camera| camera.id == id)
+        .ok_or_else(|| format!("no camera {id}"))?;
+    let mut device =
+        braun::device::Device::open_mode(std::sync::Arc::new(camera), true, Some(config))
+            .map_err(|e| e.to_string())?;
+    let mut previous = None;
+    let mut intervals = Vec::with_capacity(300);
+    let mut first_sequence = None;
+    let mut last_sequence = 0;
+    for frame in 0..361 {
+        let buffer = device.frame().map_err(|e| e.to_string())?;
+        let now = Instant::now();
+        if frame >= 60 {
+            first_sequence.get_or_insert(buffer.sequence);
+            last_sequence = buffer.sequence;
+        }
+        if frame >= 60
+            && let Some(last) = previous.replace(now)
+        {
+            intervals.push(now.duration_since(last));
+        }
+    }
+    let duration: Duration = intervals.iter().sum();
+    let sequence_intervals = last_sequence.wrapping_sub(first_sequence.unwrap());
+    println!(
+        "kernel sequence rate {:.2} fps, {} undelivered frames",
+        sequence_intervals as f64 / duration.as_secs_f64(),
+        sequence_intervals.saturating_sub(300)
+    );
+    intervals.sort_unstable();
+    println!(
+        "{id} raw {}x{} over {} intervals: {:.2} fps, median {:.1} ms, p95 {:.1} ms, max {:.1} ms",
+        config.width,
+        config.height,
+        intervals.len(),
+        intervals.len() as f64 / duration.as_secs_f64(),
+        intervals[149].as_secs_f64() * 1000.,
+        intervals[284].as_secs_f64() * 1000.,
+        intervals[299].as_secs_f64() * 1000.
+    );
+    Ok(())
+}
+
+fn fps(id: &str, config: Option<StreamConfig>) -> Result<(), String> {
     let mut session = Session::connect().map_err(|error| format!("braun: {error}"))?;
+    if let Some(config) = config {
+        session
+            .send(&Request::SetStream(Some(config)), &[])
+            .map_err(|e| e.to_string())?;
+    }
     session
         .send(&Request::Open(id.to_string()), &[])
         .map_err(|e| e.to_string())?;

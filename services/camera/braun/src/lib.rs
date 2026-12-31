@@ -38,6 +38,8 @@ pub mod profile;
 #[cfg(feature = "service")]
 pub mod session;
 #[cfg(feature = "service")]
+pub mod stream;
+#[cfg(feature = "service")]
 pub mod v4l2;
 
 pub const NAME: &str = "org.braun";

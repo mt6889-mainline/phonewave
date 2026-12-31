@@ -58,6 +58,41 @@ pub fn processing(id: &str) -> Result<Option<Processing>, String> {
     calibration_path(&file).map_or(Ok(None), |path| load(&path))
 }
 
+/// Device-verified video timings, separate from the colour calibration so
+/// older services can continue to read that calibration. Sizes are in the
+/// sensor coordinate system, before mount rotation.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VideoModes {
+    pub modes: Vec<crate::proto::StreamConfig>,
+}
+
+impl VideoModes {
+    pub fn validate(&self) -> Result<(), String> {
+        if self.modes.is_empty() || self.modes.iter().any(|mode| !mode.valid()) {
+            return Err("video modes need valid sizes and frame rates".into());
+        }
+        for (index, mode) in self.modes.iter().enumerate() {
+            if self.modes[..index].contains(mode) {
+                return Err("duplicate video mode".into());
+            }
+        }
+        Ok(())
+    }
+}
+
+pub fn video_modes(id: &str) -> Result<Vec<crate::proto::StreamConfig>, String> {
+    let file = Path::new(id).with_extension("video");
+    let modes: Option<VideoModes> = calibration_path(&file).map_or(Ok(None), |path| load(&path))?;
+    match modes {
+        Some(modes) => {
+            modes.validate()?;
+            Ok(modes.modes)
+        }
+        None => Ok(Vec::new()),
+    }
+}
+
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Calibration {
@@ -322,6 +357,11 @@ mod tests {
                     continue;
                 }
                 let text = std::fs::read_to_string(&path).unwrap();
+                if path.extension().is_some_and(|ext| ext == "video") {
+                    let modes: super::VideoModes = toml::from_str(&text).unwrap();
+                    modes.validate().unwrap();
+                    continue;
+                }
                 if path.extension().is_some_and(|ext| ext == "isp") {
                     let _: super::Processing = toml::from_str(&text).unwrap();
                     continue;
@@ -347,6 +387,28 @@ mod tests {
             toml::from_str("facing = \"front\"\nrole = \"main\"\n").unwrap();
         assert_eq!(c.facing, Some(crate::camera::Facing::Front));
         assert_eq!(c.role, Some(crate::camera::Role::Main));
+    }
+
+    #[test]
+    fn video_modes_reject_invalid_or_duplicate_entries() {
+        for text in [
+            "modes = []",
+            "modes = [{width = 0, height = 1296, fps = 60}]",
+            "modes = [{width = 2304, height = 1296, fps = 0}]",
+            "modes = [{width = 2304, height = 1296, fps = 60}, {width = 2304, height = 1296, fps = 60}]",
+        ] {
+            let modes: super::VideoModes = toml::from_str(text).unwrap();
+            assert!(modes.validate().is_err());
+        }
+        let modes: super::VideoModes =
+            toml::from_str("modes = [{width = 2304, height = 1296, fps = 60}]").unwrap();
+        modes.validate().unwrap();
+        assert!(
+            toml::from_str::<super::VideoModes>(
+                "modes = [{width = 2304, height = 1296, fps = 60, typo = true}]",
+            )
+            .is_err()
+        );
     }
 
     #[test]

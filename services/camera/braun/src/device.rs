@@ -44,6 +44,8 @@ impl Drop for Mapping {
 /// A frame the driver handed over; it goes back with the next `frame`.
 pub struct Frame<'a> {
     pub index: usize,
+    /// Kernel capture sequence, including frames for which no buffer was ready.
+    pub sequence: u32,
     pub data: &'a [u8],
     pub stride: usize,
 }
@@ -69,6 +71,7 @@ pub struct Device {
     vblank_current: Cell<Option<i32>>,
     /// Sensor lines reserved between VTS (`height + vblank`) and max exposure.
     vblank_margin: u32,
+    _mode: Option<crate::stream::ModeGuard>,
 }
 
 // The mappings are only touched from the thread that owns the device.
@@ -80,6 +83,21 @@ impl Device {
     /// requested coherent (zero CPU cache invalidation per preview frame since
     /// the GPU reads the DMA-BUF directly from DRAM).
     pub fn open(camera: Arc<Camera>, gpu_dmabuf: bool) -> io::Result<Self> {
+        Self::open_mode(camera, gpu_dmabuf, None)
+    }
+
+    pub fn open_mode(
+        camera: Arc<Camera>,
+        gpu_dmabuf: bool,
+        config: Option<crate::proto::StreamConfig>,
+    ) -> io::Result<Self> {
+        let (camera, mode) = match config {
+            Some(config) => {
+                let (camera, guard) = crate::stream::ModeGuard::configure(camera, config)?;
+                (camera, Some(guard))
+            }
+            None => (camera, None),
+        };
         // Ensure any previously active OIS releases the shared gyro SPI bus
         // before opening or streaming the next camera.
         ois::arbiter().park_all();
@@ -206,6 +224,7 @@ impl Device {
             vblank_max,
             vblank_current: Cell::new(vblank_default),
             vblank_margin,
+            _mode: mode,
         };
         for index in 0..request.count {
             let mut planes = [Plane::default(); 1];
@@ -333,6 +352,7 @@ impl Device {
                 let mut next = self.buffer(0, &mut planes);
                 ioctl(&self.video, v4l2::VIDIOC_DQBUF, &mut next)?;
                 index = next.index;
+                buffer = next;
             }
         }
         self.held = Some(index);
@@ -343,6 +363,7 @@ impl Device {
         let data = unsafe { std::slice::from_raw_parts(mapping.data, size.min(mapping.length)) };
         Ok(Frame {
             index: index as usize,
+            sequence: buffer.sequence,
             data,
             stride: self.stride,
         })
