@@ -84,7 +84,7 @@ pub enum Bayer {
 
 impl Bayer {
     /// The 10-bit Bayer and monochrome media bus codes.
-    fn from_code(code: u32) -> Option<Self> {
+    pub(crate) fn from_code(code: u32) -> Option<Self> {
         match code {
             0x3007 => Some(Bayer::Bggr),
             0x300e => Some(Bayer::Gbrg),

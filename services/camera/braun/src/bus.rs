@@ -40,13 +40,24 @@ impl Service {
                 modes
                     .into_iter()
                     .filter(|mode| {
-                        crate::v4l2::supports_size(
-                            &sensor,
-                            0,
-                            camera.bayer.mbus_code(),
-                            mode.width,
-                            mode.height,
-                        )
+                        use crate::camera::Bayer;
+                        [
+                            Bayer::Bggr,
+                            Bayer::Gbrg,
+                            Bayer::Grbg,
+                            Bayer::Rggb,
+                            Bayer::Mono,
+                        ]
+                        .into_iter()
+                        .any(|bayer| {
+                            crate::v4l2::supports_size(
+                                &sensor,
+                                0,
+                                bayer.mbus_code(),
+                                mode.width,
+                                mode.height,
+                            )
+                        })
                     })
                     .map(|mode| (mode.width, mode.height, mode.fps))
                     .collect()

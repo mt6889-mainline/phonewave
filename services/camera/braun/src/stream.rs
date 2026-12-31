@@ -4,7 +4,7 @@ use std::fs::File;
 use std::io;
 use std::sync::Arc;
 
-use crate::camera::Camera;
+use crate::camera::{Bayer, Camera};
 use crate::media::Graph;
 use crate::proto::StreamConfig;
 use crate::v4l2::{self, Range, cid};
@@ -47,6 +47,15 @@ fn blanking(height: u32, hts: u64, pixel_rate: u64, fps: u32, range: Range) -> i
     i32::try_from(value).map_err(|_| invalid("frame length is too large"))
 }
 
+/// Readout modes may change the colour phase even without changing the mount.
+/// Use the format the sensor returned, before configuring the receiver or ISP.
+fn mode_bayer(format: &v4l2::MbusFormat, config: StreamConfig) -> io::Result<Bayer> {
+    if (format.width, format.height) != (config.width, config.height) {
+        return Err(invalid("sensor does not provide the requested stream size"));
+    }
+    Bayer::from_code(format.code).ok_or_else(|| invalid("unsupported sensor colour format"))
+}
+
 /// Owns restoration independently of the capture device, including open errors.
 /// Drop this only after STREAMOFF and after releasing capture buffers.
 pub struct ModeGuard {
@@ -82,11 +91,7 @@ impl ModeGuard {
             native.bayer.mbus_code(),
         )?;
         let format = v4l2::subdev_format(&guard.sensor, 0)?;
-        if (format.width, format.height) != (config.width, config.height)
-            || format.code != native.bayer.mbus_code()
-        {
-            return Err(invalid("sensor does not provide the requested stream size"));
-        }
+        let bayer = mode_bayer(&format, config)?;
         let hblank = v4l2::value(&guard.sensor, cid::HBLANK)?;
         let pixel_rate = v4l2::value(&guard.sensor, cid::PIXEL_RATE)?;
         if hblank < 0 || pixel_rate <= 0 {
@@ -100,6 +105,7 @@ impl ModeGuard {
         v4l2::set(&guard.sensor, cid::VBLANK, vb)?;
         let exposure_range = v4l2::range(&guard.sensor, cid::EXPOSURE)?;
         let mut camera = (*native).clone();
+        camera.bayer = bayer;
         camera.width = format.width;
         camera.height = format.height;
         camera.line_us = hts as f32 / pixel_rate as f32 * 1e6;
@@ -142,6 +148,29 @@ impl Drop for ModeGuard {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn readout_mode_uses_the_returned_colour_phase() {
+        let config = StreamConfig {
+            width: 9248,
+            height: 6936,
+            fps: 15,
+        };
+        let mut format = v4l2::MbusFormat {
+            width: config.width,
+            height: config.height,
+            code: Bayer::Rggb.mbus_code(),
+            ..Default::default()
+        };
+        assert!(matches!(mode_bayer(&format, config).unwrap(), Bayer::Rggb));
+        format.code = Bayer::Bggr.mbus_code();
+        assert!(matches!(mode_bayer(&format, config).unwrap(), Bayer::Bggr));
+        format.code = 0;
+        assert!(mode_bayer(&format, config).is_err());
+        format.code = Bayer::Rggb.mbus_code();
+        format.width /= 2;
+        assert!(mode_bayer(&format, config).is_err());
+    }
+
     #[test]
     fn main_high_speed_mode_rounds_up_to_an_even_frame_length() {
         let range = Range {
