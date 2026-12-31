@@ -8,6 +8,7 @@
 use std::ffi::{CStr, CString};
 use std::os::fd::RawFd;
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use ash::vk;
 
@@ -33,11 +34,12 @@ struct Params {
     ccm1: [f32; 4],
     ccm2: [f32; 4],
     refine_ltm: [f32; 4],
+    temporal: [f32; 4],
     shading: [[f32; 4]; SHADING_NODES],
     ltm_base: [[f32; 4]; (ZONES_X * ZONES_Y) / 4],
 }
 
-const _: () = assert!(size_of::<Params>() == 4480);
+const _: () = assert!(size_of::<Params>() == 4496);
 
 /// Compiles WGSL source into SPIR-V 1.3 words for Vulkan 1.1.
 pub(crate) fn compile_wgsl(source: &str) -> Result<Vec<u32>, String> {
@@ -223,6 +225,11 @@ impl Gpu {
                     .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
                     .descriptor_count(1)
                     .stage_flags(vk::ShaderStageFlags::COMPUTE),
+                vk::DescriptorSetLayoutBinding::default()
+                    .binding(5)
+                    .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                    .descriptor_count(1)
+                    .stage_flags(vk::ShaderStageFlags::COMPUTE),
             ];
             let dsl_info = vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings);
             // SAFETY: valid descriptor set layout info.
@@ -343,6 +350,15 @@ impl Gpu {
             vk::BufferUsageFlags::STORAGE_BUFFER,
             true,
         )?;
+        // One packed BGRA history value per pixel. Only its own invocation
+        // reads and replaces it, so history needs no second dispatch or copy.
+        let history_buf = MappedBuffer::create(
+            &self.device,
+            &self.memory_properties,
+            out_bytes,
+            vk::BufferUsageFlags::STORAGE_BUFFER,
+            false,
+        )?;
         let stats_buf = MappedBuffer::create(
             &self.device,
             &self.memory_properties,
@@ -393,7 +409,7 @@ impl Gpu {
         let pool_sizes = [
             vk::DescriptorPoolSize::default()
                 .ty(vk::DescriptorType::STORAGE_BUFFER)
-                .descriptor_count(set_count * 4),
+                .descriptor_count(set_count * 5),
             vk::DescriptorPoolSize::default()
                 .ty(vk::DescriptorType::UNIFORM_BUFFER)
                 .descriptor_count(set_count),
@@ -427,6 +443,10 @@ impl Gpu {
                 .buffer(out_buf.buffer)
                 .offset(0)
                 .range(out_buf.size)];
+            let history_info = [vk::DescriptorBufferInfo::default()
+                .buffer(history_buf.buffer)
+                .offset(0)
+                .range(history_buf.size)];
             let stats_info = [vk::DescriptorBufferInfo::default()
                 .buffer(stats_buf.buffer)
                 .offset(0)
@@ -465,6 +485,11 @@ impl Gpu {
                     .dst_binding(4)
                     .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
                     .buffer_info(&params_info),
+                vk::WriteDescriptorSet::default()
+                    .dst_set(set)
+                    .dst_binding(5)
+                    .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                    .buffer_info(&history_info),
             ];
             // SAFETY: all referenced buffers and descriptor set are live.
             unsafe { self.device.update_descriptor_sets(&writes, &[]) };
@@ -505,6 +530,8 @@ impl Gpu {
             stride,
             raw_source,
             out_buf,
+            history_buf,
+            history: None,
             stats_buf,
             params_buf,
             descriptor_pool,
@@ -932,12 +959,62 @@ fn find_memory_type(
     })
 }
 
+/// History is local to one camera stream. A crop, mount transform, large
+/// exposure/colour change or a pause discards it before the next dispatch.
+#[derive(Clone, Debug)]
+struct HistoryKey {
+    geometry: [u32; 8],
+    wb: [f32; 3],
+    ccm: [f32; 9],
+    exposure: [f32; 3],
+}
+
+impl HistoryKey {
+    fn compatible(&self, previous: &Self) -> bool {
+        let close = |a: f32, b: f32, tolerance: f32| {
+            a.is_finite()
+                && b.is_finite()
+                && (a - b).abs() <= a.abs().max(b.abs()).max(1e-6) * tolerance
+        };
+        self.geometry == previous.geometry
+            && self
+                .wb
+                .iter()
+                .zip(previous.wb)
+                .all(|(&a, b)| close(a, b, 0.08))
+            && self
+                .ccm
+                .iter()
+                .zip(previous.ccm)
+                .all(|(&a, b)| a.is_finite() && b.is_finite() && (a - b).abs() <= 0.08)
+            && self
+                .exposure
+                .iter()
+                .zip(previous.exposure)
+                .all(|(&a, b)| close(a, b, 0.15))
+    }
+}
+
+// Independent luma and chroma weights keep fine brightness detail while
+// averaging colour speckle. Motion and scene changes gate both in WGSL.
+fn temporal_params(gain: f32, digital: f32) -> [f32; 4] {
+    let t = ((gain.max(1.0) * digital.max(1.0)).log2() / 5.5).clamp(0.0, 1.0);
+    [
+        0.18 + 0.47 * t,
+        0.42 + 0.36 * t,
+        0.035 + 0.065 * t,
+        0.10 + 0.12 * t,
+    ]
+}
+
 /// Per-camera-session Vulkan compute runner.
 pub struct GpuSession {
     gpu: Arc<Gpu>,
     stride: usize,
     raw_source: RawSource,
     out_buf: MappedBuffer,
+    history_buf: MappedBuffer,
+    history: Option<(HistoryKey, Instant)>,
     stats_buf: MappedBuffer,
     params_buf: MappedBuffer,
     descriptor_pool: vk::DescriptorPool,
@@ -960,6 +1037,7 @@ impl GpuSession {
         gain: f32,
         digital: f32,
         zoom: f32,
+        exposure_lines: u32,
     ) -> Result<(&[u8], usize, usize, Stats), String> {
         let cells_x = camera.width as usize / 2;
         let cells_y = camera.height as usize / 2;
@@ -989,13 +1067,36 @@ impl GpuSession {
                 gain,
                 digital,
             );
+        let key = HistoryKey {
+            geometry: [
+                width as u32,
+                height as u32,
+                first_x as u32,
+                first_y as u32,
+                step as u32,
+                camera.rotation,
+                u32::from(camera.mirror),
+                u32::from(rendering.preview_enhance)
+                    | (u32::from(rendering.processing.denoise) << 1),
+            ],
+            wb: rendering.wb,
+            ccm: rendering.ccm,
+            exposure: [gain, digital, exposure_lines as f32],
+        };
+        let now = Instant::now();
+        let history_valid = rendering.processing.denoise
+            && do_refine
+            && self.history.as_ref().is_some_and(|(previous, time)| {
+                now.duration_since(*time) <= Duration::from_millis(200) && key.compatible(previous)
+            });
         let flags = u32::from(camera.mirror)
             | (u32::from(is_mtk) << 1)
             | (u32::from(has_shading) << 2)
             | (u32::from(rendering.processing.centre_meter) << 3)
             | (u32::from(do_refine) << 4)
             | (u32::from(rendering.preview_enhance) << 5)
-            | (u32::from(matches!(camera.bayer, crate::camera::Bayer::Mono)) << 6);
+            | (u32::from(matches!(camera.bayer, crate::camera::Bayer::Mono)) << 6)
+            | (u32::from(history_valid) << 7);
 
         let mut shading = [[1.0f32; 4]; SHADING_NODES];
         if has_shading {
@@ -1051,6 +1152,7 @@ impl GpuSession {
             ccm1: [m[3], m[4], m[5], dn_luma],
             ccm2: [m[6], m[7], m[8], dn_sigma],
             refine_ltm: [dn_shadow_floor, dn_sharpen, ltm_str[0], ltm_str[1]],
+            temporal: temporal_params(gain, digital),
             shading,
             ltm_base,
         };
@@ -1111,7 +1213,7 @@ impl GpuSession {
                 .dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE)];
             device.cmd_pipeline_barrier(
                 cb,
-                vk::PipelineStageFlags::HOST | vk::PipelineStageFlags::BOTTOM_OF_PIPE,
+                vk::PipelineStageFlags::HOST | vk::PipelineStageFlags::ALL_COMMANDS,
                 vk::PipelineStageFlags::COMPUTE_SHADER,
                 vk::DependencyFlags::empty(),
                 &pre_barrier,
@@ -1172,6 +1274,9 @@ impl GpuSession {
                 .map_err(|err| format!("wait fence: {err}"))?;
         }
 
+        // The fence has completed all per-pixel history stores. The next
+        // submission's pre-barrier makes them visible to shader reads.
+        self.history = (do_refine && rendering.processing.denoise).then_some((key, now));
         self.out_buf.invalidate(device)?;
         self.stats_buf.invalidate(device)?;
 
@@ -1235,6 +1340,9 @@ impl Drop for GpuSession {
             device.unmap_memory(self.out_buf.memory);
             device.destroy_buffer(self.out_buf.buffer, None);
             device.free_memory(self.out_buf.memory, None);
+            device.unmap_memory(self.history_buf.memory);
+            device.destroy_buffer(self.history_buf.buffer, None);
+            device.free_memory(self.history_buf.memory, None);
             device.unmap_memory(self.stats_buf.memory);
             device.destroy_buffer(self.stats_buf.buffer, None);
             device.free_memory(self.stats_buf.memory, None);
@@ -1247,9 +1355,267 @@ impl Drop for GpuSession {
 
 #[cfg(test)]
 mod tests {
-    use super::{Gpu, compile_shader};
+    use super::{Gpu, HistoryKey, compile_shader, temporal_params};
     use crate::camera::{Bayer, Camera, Colour, Facing, Pipeline};
     use crate::isp::{self, Rendering, Tone};
+
+    fn test_camera(w: usize, h: usize) -> Camera {
+        Camera {
+            id: "test".into(),
+            model: "test".into(),
+            name: "TEST".into(),
+            entity: "test".into(),
+            media: std::path::PathBuf::new(),
+            phy: "phy0".into(),
+            pipeline: Pipeline::QcomCamss,
+            facing: Facing::Back,
+            role: None,
+            zoom: None,
+            width: w as u32,
+            height: h as u32,
+            bayer: Bayer::Rggb,
+            black: 64.0,
+            clip: 1000.0,
+            line_us: 10.0,
+            min_lines: 4,
+            max_lines: 1000,
+            line_step: 1,
+            gain: None,
+            gain_codes: 0..=0,
+            max_gain: 16.0,
+            rotation: 90,
+            mirror: false,
+            lens: None,
+            ois: None,
+            colour: Colour::untuned(),
+            tuned: false,
+            notes: Vec::new(),
+        }
+    }
+
+    fn hardware_gpu() -> Option<std::sync::Arc<Gpu>> {
+        match Gpu::new() {
+            Ok(gpu) => Some(gpu),
+            Err(error) => {
+                assert!(
+                    std::env::var_os("BRAUN_REQUIRE_GPU_TESTS").is_none(),
+                    "GPU required: {error}"
+                );
+                eprintln!("Skipping hardware preview check: {error}");
+                None
+            }
+        }
+    }
+
+    fn noisy_raw(w: usize, h: usize, seed: u32, edge: usize) -> Vec<u8> {
+        let mut raw = vec![0u8; w * h * 5 / 4];
+        for y in 0..h {
+            for group in 0..w / 4 {
+                for sub in 0..4 {
+                    let x = group * 4 + sub;
+                    let mut v = seed ^ (x as u32 * 374_761) ^ (y as u32 * 668_265);
+                    v ^= v >> 16;
+                    v = v.wrapping_mul(0x7feb352d);
+                    v ^= v >> 15;
+                    let value = if x < edge {
+                        260 + (v % 65) as i32 - 32
+                    } else {
+                        650
+                    } as u16;
+                    let off = y * w * 5 / 4 + group * 5;
+                    raw[off + sub] = (value >> 2) as u8;
+                    raw[off + 4] |= ((value & 3) as u8) << (sub * 2);
+                }
+            }
+        }
+        raw
+    }
+
+    #[test]
+    fn history_key_rejects_transform_exposure_and_colour_changes() {
+        let key = HistoryKey {
+            geometry: [64, 48, 0, 0, 1, 0, 0, 3],
+            wb: [1.; 3],
+            ccm: [1., 0., 0., 0., 1., 0., 0., 0., 1.],
+            exposure: [8., 1., 100.],
+        };
+        assert!(key.compatible(&key));
+        let mut other = key.clone();
+        other.exposure[2] = 104.;
+        assert!(key.compatible(&other));
+        for field in 0..8 {
+            let mut changed = key.clone();
+            changed.geometry[field] += 1;
+            assert!(!key.compatible(&changed));
+        }
+        for value in [200., f32::NAN, f32::INFINITY] {
+            let mut changed = key.clone();
+            changed.exposure[2] = value;
+            assert!(!key.compatible(&changed));
+        }
+        other = key.clone();
+        other.wb[0] = 1.5;
+        assert!(!key.compatible(&other));
+        other = key.clone();
+        other.ccm[1] = 0.3;
+        assert!(!key.compatible(&other));
+    }
+
+    #[test]
+    fn temporal_weights_are_bounded_and_gain_adaptive() {
+        let low = temporal_params(1., 1.);
+        let high = temporal_params(16., 4.);
+        for i in 0..4 {
+            assert!(high[i] >= low[i] && high[i] < 0.8);
+        }
+        assert!(high[1] > high[0]);
+    }
+
+    #[test]
+    fn temporal_preview_reduces_flicker_without_scene_cut_trails() {
+        let Some(gpu) = hardware_gpu() else {
+            return;
+        };
+        let (w, h) = (128, 96);
+        let mut cam = test_camera(w, h);
+        cam.rotation = 0;
+        let mut rendering = Rendering::neutral(&cam.colour);
+        rendering.processing.denoise = true;
+        let raw = noisy_raw(w, h, 0, w / 2);
+        let mut spatial = gpu.open_session(&cam, w * 5 / 4, &[], raw.len()).unwrap();
+        let mut temporal = gpu.open_session(&cam, w * 5 / 4, &[], raw.len()).unwrap();
+        let (mut spatial_diff, mut temporal_diff) = (0u64, 0u64);
+        let (mut last_s, mut last_t) = (Vec::<u8>::new(), Vec::<u8>::new());
+        for seed in 0..32 {
+            let raw = noisy_raw(w, h, seed * 912_731, w / 2);
+            spatial.history = None;
+            let s = spatial
+                .preview(0, &raw, &cam, &rendering, 16., 1., 1., 100)
+                .unwrap()
+                .0
+                .to_vec();
+            let t = temporal
+                .preview(0, &raw, &cam, &rendering, 16., 1., 1., 100)
+                .unwrap()
+                .0
+                .to_vec();
+            if seed > 4 {
+                for y in 4..h / 2 - 4 {
+                    for x in 4..w / 4 - 4 {
+                        for c in 0..3 {
+                            let i = (y * (w / 2) + x) * 4 + c;
+                            spatial_diff += (i32::from(s[i]) - i32::from(last_s[i])).pow(2) as u64;
+                            temporal_diff += (i32::from(t[i]) - i32::from(last_t[i])).pow(2) as u64;
+                        }
+                    }
+                }
+            }
+            last_s = s;
+            last_t = t;
+        }
+        eprintln!(
+            "Temporal/static frame-difference ratio {:.3}",
+            temporal_diff as f64 / spatial_diff as f64
+        );
+        assert!(
+            temporal_diff * 100 < spatial_diff * 70,
+            "temporal filtering must reduce static flicker"
+        );
+        // A bright moving edge must replace the old darker region immediately.
+        let moved = noisy_raw(w, h, 55, w / 2 - 16);
+        spatial.history = None;
+        let fresh = spatial
+            .preview(0, &moved, &cam, &rendering, 16., 1., 1., 100)
+            .unwrap()
+            .0
+            .to_vec();
+        let tracked = temporal
+            .preview(0, &moved, &cam, &rendering, 16., 1., 1., 100)
+            .unwrap()
+            .0
+            .to_vec();
+        for y in 4..h / 2 - 4 {
+            for x in w / 4 - 7..w / 4 - 1 {
+                let i = (y * (w / 2) + x) * 4;
+                assert_eq!(
+                    &fresh[i..i + 4],
+                    &tracked[i..i + 4],
+                    "moving edge left a trail"
+                );
+            }
+        }
+        // Every pixel changes abruptly. History must be rejected immediately.
+        let cut = noisy_raw(w, h, 0, 0);
+        spatial.history = None;
+        let fresh = spatial
+            .preview(0, &cut, &cam, &rendering, 16., 1., 1., 100)
+            .unwrap()
+            .0
+            .to_vec();
+        let after_cut = temporal
+            .preview(0, &cut, &cam, &rendering, 16., 1., 1., 100)
+            .unwrap()
+            .0
+            .to_vec();
+        // The unchanged bright area may differ by one 8-bit code through
+        // YCoCg rounding. A changed scene must not retain visible history.
+        let cut_error = fresh
+            .iter()
+            .zip(&after_cut)
+            .map(|(&a, &b)| a.abs_diff(b))
+            .max()
+            .unwrap();
+        assert!(
+            cut_error <= 1,
+            "scene cut left a trail of {cut_error} codes"
+        );
+        // Crop changes discard history, including resizes of the same allocation.
+        let raw = noisy_raw(w, h, 15, w / 2);
+        spatial.history = None;
+        let fresh = spatial
+            .preview(0, &raw, &cam, &rendering, 16., 1., 2., 100)
+            .unwrap()
+            .0
+            .to_vec();
+        let zoomed = temporal
+            .preview(0, &raw, &cam, &rendering, 16., 1., 2., 100)
+            .unwrap()
+            .0
+            .to_vec();
+        assert_eq!(fresh, zoomed);
+    }
+
+    #[test]
+    #[ignore = "explicit hardware timing check"]
+    fn preview_hardware_timing() {
+        let gpu = hardware_gpu().expect("hardware timing requires a Vulkan GPU");
+        let (w, h) = (4624, 3468);
+        let cam = test_camera(w, h);
+        let raw = noisy_raw(w, h, 123, w / 2);
+        let mut rendering = Rendering::neutral(&cam.colour);
+        rendering.processing.denoise = true;
+        let mut session = gpu.open_session(&cam, w * 5 / 4, &[], raw.len()).unwrap();
+        for temporal in [false, true] {
+            let mut times = Vec::new();
+            for i in 0..70 {
+                if !temporal {
+                    session.history = None;
+                }
+                let start = std::time::Instant::now();
+                session
+                    .preview(0, &raw, &cam, &rendering, 8., 1., 1., 100)
+                    .unwrap();
+                if i >= 10 {
+                    times.push(start.elapsed().as_secs_f64() * 1000.);
+                }
+            }
+            times.sort_by(f64::total_cmp);
+            eprintln!(
+                "Preview temporal={temporal} median={:.3} ms p95={:.3} ms",
+                times[30], times[57]
+            );
+        }
+    }
 
     #[test]
     fn shader_compiles_to_spirv() {
@@ -1283,37 +1649,7 @@ mod tests {
                 row[g * 5 + 4] = lsb;
             }
         }
-        let cam = Camera {
-            id: "test".into(),
-            model: "test".into(),
-            name: "TEST".into(),
-            entity: "test".into(),
-            media: std::path::PathBuf::new(),
-            phy: "phy0".into(),
-            pipeline: Pipeline::QcomCamss,
-            facing: Facing::Back,
-            role: None,
-            zoom: None,
-            width: w as u32,
-            height: h as u32,
-            bayer: Bayer::Rggb,
-            black: 64.0,
-            clip: 1000.0,
-            line_us: 10.0,
-            min_lines: 4,
-            max_lines: 1000,
-            line_step: 1,
-            gain: None,
-            gain_codes: 0..=0,
-            max_gain: 16.0,
-            rotation: 90,
-            mirror: false,
-            lens: None,
-            ois: None,
-            colour: Colour::untuned(),
-            tuned: false,
-            notes: Vec::new(),
-        };
+        let cam = test_camera(w, h);
         let mut r_off = Rendering::neutral(&cam.colour);
         r_off.preview_enhance = false;
         r_off.processing.denoise = false;
@@ -1366,7 +1702,7 @@ mod tests {
         };
         let mut session = gpu.open_session(&cam, stride, &[], raw.len()).unwrap();
         let (g_on, gw, gh, _) = session
-            .preview(0, &raw, &cam, &r_on, 8.0, 2.0, 1.0)
+            .preview(0, &raw, &cam, &r_on, 8.0, 2.0, 1.0, 100)
             .unwrap();
         assert_eq!((gw, gh), (p_on.width, p_on.height));
         let v_gpu = chroma_var(g_on, gw, gh);

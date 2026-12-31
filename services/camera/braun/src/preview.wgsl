@@ -12,7 +12,8 @@ struct Params {
     // [cells_x, cells_y, rotation, flags]
     // flags: bit 0 = mirror, bit 1 = is_mtk, bit 2 = has_shading,
     //        bit 3 = centre meter, bit 4 = refine (denoise/CAS/shadow floor),
-    //        bit 5 = photo-parity display lift + temporal LTM, bit 6 = monochrome
+    //        bit 5 = photo-parity display lift + temporal LTM, bit 6 = monochrome,
+    //        bit 7 = temporal denoise history is valid
     dims2: vec4<u32>,
     // Bayer cell offsets for [R, G1, G2, B]
     cell_dx: vec4<u32>,
@@ -28,6 +29,8 @@ struct Params {
     ccm2: vec4<f32>,
     // [shadow_chroma_floor, sharpen_amount, ltm_shadow_lift, ltm_hi_pull]
     refine_ltm: vec4<f32>,
+    // [history luma weight, history chroma weight, luma motion limit, chroma motion limit]
+    temporal: vec4<f32>,
     // 17x13 = 221 lens shading nodes [r, g, b, 0]
     shading: array<vec4<f32>, 221>,
     // 16x12 = 192 temporal preview LTM log2-luminance nodes packed 4 per vec4
@@ -44,6 +47,8 @@ struct Params {
 @group(0) @binding(2) var<storage, read_write> stats: array<atomic<u32>>;
 @group(0) @binding(3) var<storage, read> tone_lut: array<u32>;
 @group(0) @binding(4) var<uniform> params: Params;
+// Each invocation exclusively owns its sensor-coordinate pixel across frames.
+@group(0) @binding(5) var<storage, read_write> history: array<u32>;
 
 // 16x16 transpose tile (+1 padding column avoids bank conflicts).
 var<workgroup> tile: array<u32, 272>;
@@ -366,6 +371,8 @@ fn main(
             var blur_y = 0.0;
             var min_y = c_yc.x;
             var max_y = c_yc.x;
+            var lo_yc = c_yc;
+            var hi_yc = c_yc;
             for (var ky = -1; ky <= 1; ky = ky + 1) {
                 let ly = u32(clamp(i32(lid.y) + ky, 0, i32(max_ly)));
                 let wy_s = select(0.5, 1.0, ky == 0);
@@ -373,6 +380,8 @@ fn main(
                     let lx = u32(clamp(i32(lid.x) + kx, 0, i32(max_lx)));
                     let sw = wy_s * select(0.5, 1.0, kx == 0);
                     let n_yc = bgra_to_ycocg(tile[ly * 17u + lx]);
+                    lo_yc = min(lo_yc, n_yc);
+                    hi_yc = max(hi_yc, n_yc);
                     blur_y = blur_y + n_yc.x * sw;
                     min_y = min(min_y, n_yc.x);
                     max_y = max(max_y, n_yc.x);
@@ -409,7 +418,25 @@ fn main(
                 out_co = out_co * keep;
                 out_cg = out_cg * keep;
             }
-            pixel = ycocg_to_bgra(vec3<f32>(out_y, out_co, out_cg));
+            var current = vec3<f32>(out_y, out_co, out_cg);
+            let index = y * width + x;
+            // An uninitialised buffer is never read on the first frame.
+            if (flags & 128u) != 0u {
+                let previous = bgra_to_ycocg(history[index]);
+                let delta = abs(previous - current);
+                // A moving edge or scene cut immediately rejects stale colour.
+                let motion = max(delta.x / params.temporal.z,
+                    max(delta.y, delta.z) / params.temporal.w);
+                let confidence = max(1.0 - motion * motion, 0.0);
+                // Limit history to this frame's neighbourhood to stop trails.
+                let margin = vec3<f32>(0.008, 0.016, 0.016);
+                let bounded = clamp(previous, lo_yc - margin, hi_yc + margin);
+                let weight = vec3<f32>(params.temporal.x, params.temporal.y, params.temporal.y)
+                    * confidence * confidence;
+                current = mix(current, bounded, weight);
+            }
+            pixel = ycocg_to_bgra(current);
+            history[index] = pixel;
         }
         workgroupBarrier();
     }

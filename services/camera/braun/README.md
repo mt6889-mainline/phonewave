@@ -278,3 +278,22 @@ restore its normal stream after using the still mode. The command
 braunctl shot-mode ov64b 9248 6936 15 photo.jpg exercises this path.
 The full-resolution mode has a slower viewfinder and is separate from
 60 fps video.
+
+## Noise reduction
+
+A module with denoise enabled in its .isp file uses motion-adaptive
+Vulkan temporal filtering in addition to spatial preview denoising.
+The same processed frames feed live clients and video recording. One
+packed history value per preview pixel is read and replaced within the
+existing compute dispatch. No previous camera frames are saved to disk.
+Luma and chroma have separate gain-adaptive weights. Scene changes and
+moving edges reject history, and neighbourhood bounds limit trails.
+A crop, rotation, large exposure or colour change, or a pause over 200 ms
+invalidates history. A new session always starts without history.
+The CPU fallback retains spatial filtering without temporal accumulation.
+
+Still photos use the existing full-resolution Vulkan bilateral passes.
+The module's denoise setting strengthens their gain-adaptive noise model
+and reduces sharpening of residual grain. CPU development shares those
+parameters. These filters preserve strong edges in synthetic tests, but
+real detail, motion, skin tones and performance require device checks.

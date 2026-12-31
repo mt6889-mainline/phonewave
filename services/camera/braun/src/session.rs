@@ -1372,6 +1372,7 @@ impl Session {
                     exposure.gain,
                     exposure.digital,
                     self.zoom,
+                    exposure.lines,
                 ) {
                     Ok(result) => result,
                     Err(error) => {
