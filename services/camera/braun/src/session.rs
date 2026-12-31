@@ -1103,7 +1103,9 @@ impl Session {
         let mut timing_frames = 0u32;
         let mut capture_time = Duration::ZERO;
         let mut render_time = Duration::ZERO;
+        let large_preview = u64::from(camera.width) * u64::from(camera.height) > 24_000_000;
         loop {
+            let large_frame_start = large_preview.then(Instant::now);
             if WANTED.load(Ordering::SeqCst) != self.id {
                 tell(
                     &self.socket,
@@ -1607,6 +1609,15 @@ impl Session {
                 }
                 telemetry_dirty = false;
                 telemetry_frames = 0;
+            }
+            // A 64 MP development already owns the raw frame. Keep a live
+            // viewfinder at four fps while giving its expensive full-resolution
+            // passes GPU bandwidth. Normal modes and idle high-res previews
+            // retain their existing cadence.
+            if LARGE_PHOTO_BUSY.load(Ordering::Acquire)
+                && let Some(start) = large_frame_start
+            {
+                std::thread::sleep(Duration::from_millis(250).saturating_sub(start.elapsed()));
             }
         }
     }

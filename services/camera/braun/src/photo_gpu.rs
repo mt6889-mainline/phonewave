@@ -27,6 +27,17 @@ use crate::photo::{
 const UNIFORM_ALIGN: usize = 256;
 const UNIFORM_ARENA_BYTES: usize = 256 * 1024;
 const MAX_DESCRIPTOR_SETS: u32 = 128;
+// At most 4 Mpixel per submission. Keep the shared queue available to preview
+// and the compositor while a full-resolution still develops.
+const MAX_PHOTO_GROUPS: u32 = 16384;
+
+fn band_rows(groups_x: u32, groups_y: u32) -> u32 {
+    if groups_x.saturating_mul(groups_y) <= MAX_PHOTO_GROUPS {
+        groups_y.max(1)
+    } else {
+        (MAX_PHOTO_GROUPS / groups_x.max(1)).clamp(1, 32)
+    }
+}
 
 struct ComputeStage {
     dsl: vk::DescriptorSetLayout,
@@ -90,7 +101,8 @@ impl ComputeStage {
             .name(&entry);
         let cp_info = vk::ComputePipelineCreateInfo::default()
             .stage(stage)
-            .layout(layout);
+            .layout(layout)
+            .flags(vk::PipelineCreateFlags::DISPATCH_BASE);
         // SAFETY: valid compute pipeline info.
         let res =
             unsafe { device.create_compute_pipelines(vk::PipelineCache::null(), &[cp_info], None) };
@@ -382,7 +394,7 @@ impl<'a> ShotRunner<'a> {
                 .begin_command_buffer(self.cb, &info)
                 .map_err(|err| format!("begin cb: {err}"))?;
             let pre = [vk::MemoryBarrier::default()
-                .src_access_mask(vk::AccessFlags::HOST_WRITE)
+                .src_access_mask(vk::AccessFlags::HOST_WRITE | vk::AccessFlags::MEMORY_WRITE)
                 .dst_access_mask(
                     vk::AccessFlags::SHADER_READ
                         | vk::AccessFlags::SHADER_WRITE
@@ -391,7 +403,7 @@ impl<'a> ShotRunner<'a> {
                 )];
             self.gpu.device.cmd_pipeline_barrier(
                 self.cb,
-                vk::PipelineStageFlags::HOST,
+                vk::PipelineStageFlags::HOST | vk::PipelineStageFlags::ALL_COMMANDS,
                 vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::TRANSFER,
                 vk::DependencyFlags::empty(),
                 &pre,
@@ -450,6 +462,37 @@ impl<'a> ShotRunner<'a> {
         groups_x: u32,
         groups_y: u32,
     ) -> Result<(), String> {
+        let rows = band_rows(groups_x, groups_y);
+        for base_y in (0..groups_y).step_by(rows as usize) {
+            self.dispatch_band(
+                stage,
+                storage_bufs,
+                uniform,
+                groups_x,
+                base_y,
+                (groups_y - base_y).min(rows),
+            )?;
+            if base_y + rows < groups_y {
+                // End the submission, not just the dispatch. Large batches on
+                // a Job Manager GPU otherwise hold the shared queue until the
+                // photo completes and make the preview's fence wait time out.
+                self.submit_and_wait()?;
+                self.begin()?;
+            }
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn dispatch_band<T: Copy>(
+        &mut self,
+        stage: &ComputeStage,
+        storage_bufs: &[(vk::Buffer, vk::DeviceSize)],
+        uniform: &T,
+        groups_x: u32,
+        base_y: u32,
+        groups_y: u32,
+    ) -> Result<(), String> {
         let (u_off, u_size) = self.uniforms.as_mut().unwrap().push(uniform)?;
         let u_buf = self.uniforms.as_ref().unwrap().buf.buffer;
         let layouts = [stage.dsl];
@@ -501,7 +544,9 @@ impl<'a> ShotRunner<'a> {
                 &[set],
                 &[],
             );
-            self.gpu.device.cmd_dispatch(self.cb, groups_x, groups_y, 1);
+            self.gpu
+                .device
+                .cmd_dispatch_base(self.cb, 0, base_y, 0, groups_x, groups_y, 1);
         }
         Ok(())
     }
@@ -1975,6 +2020,22 @@ mod tests {
         }
     }
 
+    #[test]
+    fn photo_bands_cover_the_dispatch_without_overlap() {
+        for (x, y) in [(8, 6), (40, 113), (289, 217), (578, 434), (434, 578)] {
+            let rows = band_rows(x, y);
+            let bands: Vec<_> = (0..y)
+                .step_by(rows as usize)
+                .map(|base| (base, (y - base).min(rows)))
+                .collect();
+            assert_eq!(bands.iter().map(|b| b.1).sum::<u32>(), y);
+            for pair in bands.windows(2) {
+                assert_eq!(pair[0].0 + pair[0].1, pair[1].0);
+            }
+            assert!(bands.iter().all(|&(_, n)| x * n <= MAX_PHOTO_GROUPS));
+        }
+    }
+
     fn make_raw10(w: usize, h: usize, f: impl Fn(usize, usize) -> u16) -> Vec<u8> {
         let stride = w * 5 / 4;
         let mut buf = vec![0u8; stride * h];
@@ -2328,6 +2389,57 @@ mod tests {
             night_mad < 1.0,
             "GPU brightened high-ISO night mismatch vs CPU: MAD={night_mad:.3}"
         );
+    }
+
+    #[test]
+    fn photo_band_submissions_preserve_pixels_and_rotation() {
+        let gpu = match Gpu::new() {
+            Ok(gpu) => gpu,
+            Err(error) => {
+                assert!(
+                    std::env::var_os("BRAUN_REQUIRE_GPU_TESTS").is_none(),
+                    "{error}"
+                );
+                return;
+            }
+        };
+        // Non-multiple final band, with both sensor and upright dispatches
+        // exceeding the group budget. Inspecting all pixels catches gaps,
+        // overlaps, lost uniforms, or missing inter-submission visibility.
+        let (w, h) = (640, 6800);
+        let stride = w * 5 / 4;
+        let groups = vec![Group {
+            exposure: 10_000.,
+            frames: vec![make_raw10(w, h, |x, y| (100 + x / 4 + y / 6) as u16)],
+        }];
+        for rotation in [0, 90, 180, 270] {
+            let cam = test_cam(w as u32, h as u32, Bayer::Bggr, rotation);
+            let rendering = Rendering::neutral(&cam.colour);
+            let opts = DevelopOptions {
+                gpu: Some(gpu.clone()),
+                ..Default::default()
+            };
+            let (cpu, cw, ch, _) = develop_to_rgb_cpu(
+                &groups, &cam, stride, 10_000., 1., 1., None, &rendering, &opts,
+            )
+            .unwrap();
+            let (pixels, gw, gh, _) = develop_to_rgb_gpu(
+                &gpu, &groups, &cam, stride, 10_000., 1., 1., None, &rendering, &opts,
+            )
+            .unwrap();
+            assert_eq!((cw, ch), (gw, gh));
+            let mad = cpu
+                .iter()
+                .zip(&pixels)
+                .map(|(&a, &b)| f64::from(a.abs_diff(b)))
+                .sum::<f64>()
+                / cpu.len() as f64;
+            assert!(
+                mad < 1.,
+                "banded photo differs, rotation={rotation}, MAD={mad}"
+            );
+            assert!(pixels.iter().any(|&v| v > 100));
+        }
     }
 
     #[test]
