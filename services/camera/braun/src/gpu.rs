@@ -301,6 +301,7 @@ impl Gpu {
                 .module(shader_module)
                 .name(&entry_name);
             let cp_info = vk::ComputePipelineCreateInfo::default()
+                .flags(vk::PipelineCreateFlags::DISPATCH_BASE)
                 .stage(stage)
                 .layout(pipeline_layout);
             // SAFETY: valid compute pipeline info.
@@ -410,6 +411,7 @@ impl Gpu {
                     .module(module)
                     .name(c"main");
                 let pipeline = vk::ComputePipelineCreateInfo::default()
+                    .flags(vk::PipelineCreateFlags::DISPATCH_BASE)
                     .stage(stage)
                     .layout(self.pipeline_layout);
                 // SAFETY: the module and layout are live. Cache access is serialized.
@@ -1363,12 +1365,14 @@ impl GpuSession {
                 &[descriptor_set],
                 &[],
             );
-            device.cmd_dispatch(
-                cb,
-                (width as u32).div_ceil(WORKGROUP_SIZE),
-                (height as u32).div_ceil(WORKGROUP_SIZE),
-                1,
-            );
+            // Keep each job short enough for the compositor to run between
+            // camera bands on Job Manager GPUs. Bands write disjoint pixels
+            // and statistics, so no intermediate barrier or image copy is needed.
+            let groups_x = (width as u32).div_ceil(WORKGROUP_SIZE);
+            let groups_y = (height as u32).div_ceil(WORKGROUP_SIZE);
+            for base_y in (0..groups_y).step_by(8) {
+                device.cmd_dispatch_base(cb, 0, base_y, 0, groups_x, (groups_y - base_y).min(8), 1);
+            }
 
             let post_barrier = [vk::MemoryBarrier::default()
                 .src_access_mask(vk::AccessFlags::SHADER_WRITE)
@@ -1767,7 +1771,7 @@ mod tests {
             .enumerate()
             {
                 for step in 1..=3 {
-                    let (w, h) = ((step - 1) * 2048 + 132, 98);
+                    let (w, h) = ((step - 1) * 2048 + 132, 600);
                     let mut cam = test_camera(w, h);
                     cam.bayer = bayer;
                     cam.rotation = ((i + step) % 4 * 90) as u32;

@@ -297,3 +297,12 @@ The module's denoise setting strengthens their gain-adaptive noise model
 and reduces sharpening of residual grain. CPU development shares those
 parameters. These filters preserve strong edges in synthetic tests, but
 real detail, motion, skin tones and performance require device checks.
+
+Preview pipelines are cached for the active sensor format, Bayer order,
+binning and mount transform. The generic shader remains available on
+compilation failure or beyond the bounded cache. BRAUN_GENERIC_PREVIEW=1
+selects the generic shader for comparisons. GPU dispatches use bands of
+128 source-preview rows, letting other GPU clients run between camera
+jobs. All bands retain the full sample coverage and processing stages.
+BRAUN_TRACE_TIMING=1 also reports average parameter/upload preparation,
+dispatch/fence and readback times without logging any image content.
