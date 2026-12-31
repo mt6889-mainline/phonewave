@@ -266,18 +266,33 @@ and focus settle.
 PhotoModes(id) lists optional sensor-coordinate (width, height, fps)
 entries from the module's .photo file. An entry is returned only when the
 running sensor driver enumerates that exact frame size. The MT6889 OV64B
-candidate advertises 9248 × 6936 at 15 fps. Its vendor register sequence
-selects on-sensor remosaicing of the four-cell Bayer array. Actual capture
-and colour at this mode still require device validation.
+mode advertises 9248 × 6936 at 15 fps and selects on-sensor remosaicing
+of the four-cell Bayer array. Native RAW capture reached 15 fps on MT6889.
+The processed full-mode viewfinder delivers about 10 fps. Full-size JPEG
+dimensions and nonblank output have been checked. Colour and detail still
+need visual assessment.
 
 Clients use SetStream and CaptureMode::Fast for a full-resolution shot.
-The service limits capture buffers to 160 MiB and permits one photo larger
+The service limits capture buffers to 256 MiB and permits one photo larger
 than 24 MP to develop at a time. A large photo releases its demosaicing
 scratch buffers before allocating the second colour buffer. A caller must
 restore its normal stream after using the still mode. The command
 braunctl shot-mode ov64b 9248 6936 15 photo.jpg exercises this path.
 The full-resolution mode has a slower viewfinder and is separate from
 60 fps video.
+
+Large still passes use bounded compute submissions with fences between
+bands. A 64 MP pass otherwise exceeds the G77 scheduler watchdog and can
+leave a blank JPEG despite a completed Vulkan fence. Band boundaries keep
+uniforms, descriptor sets and storage alive until completion. Synthetic
+CPU/GPU comparisons cover all four rotations and incomplete final bands.
+While a large still develops, its live preview is limited to four fps to
+leave GPU bandwidth for processing. Normal modes and the idle full-mode
+viewfinder retain their existing cadence.
+
+64 MP RAW16 capture requests two buffers. A memory allocation failure falls
+back to one buffer without changing the cache policy. The board uses a
+384 MiB CMA pool to leave space for full-resolution capture and display.
 
 ## Noise reduction
 
