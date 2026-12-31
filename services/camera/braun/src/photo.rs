@@ -138,7 +138,9 @@ impl NoiseProfile {
     ) -> Self {
         let base_iso = (sensor_gain.max(1.0) * digital.max(1.0)) / effective_frames.max(1.0).sqrt();
         let eff_iso = if extra_denoise {
-            base_iso * 1.35
+            // Single-frame shots need more help than the burst path. Keep
+            // the same gain-adaptive model in CPU and Vulkan development.
+            base_iso * 2.0
         } else {
             base_iso
         };
@@ -197,8 +199,8 @@ impl NoiseProfile {
             shadow_chroma_floor,
             shadow_chroma_min_keep,
             coarse_chroma_passes,
-            sharpen_amount,
-            sharpen_coring,
+            sharpen_amount: sharpen_amount * if extra_denoise { 0.65 } else { 1.0 },
+            sharpen_coring: sharpen_coring * if extra_denoise { 1.25 } else { 1.0 },
         }
     }
 
@@ -3207,6 +3209,42 @@ mod tests {
             max_chroma_err < 0.05,
             "false colour at sharp vertical edge: max_chroma_err={max_chroma_err}"
         );
+    }
+
+    #[test]
+    fn extra_photo_denoise_reduces_single_frame_grain_and_keeps_edges() {
+        let (w, h) = (64, 48);
+        let mut source = [Plane::new(w, h), Plane::new(w, h), Plane::new(w, h)];
+        for (c, plane) in source.iter_mut().enumerate() {
+            for y in 0..h {
+                for x in 0..w {
+                    let base = if x < w / 2 { 0.20 } else { 0.75 };
+                    plane.data[y * w + x] = base + (noise(c as u64 + 15, x, y) - 0.5) * 0.10;
+                }
+            }
+        }
+        let mut normal = source.clone();
+        let mut stronger = source;
+        let regular = NoiseProfile::compute(1., 1., 1., false, false);
+        let extra = NoiseProfile::compute(1., 1., 1., true, false);
+        denoise_rgb(&mut normal, &regular);
+        denoise_rgb(&mut stronger, &extra);
+        let grain = |rgb: &Rgb| -> f32 {
+            let mut sum = 0.;
+            for y in 5..h - 5 {
+                for x in 5..w / 2 - 5 {
+                    for p in rgb {
+                        sum += (p.at(x, y) - 0.20).powi(2);
+                    }
+                }
+            }
+            sum
+        };
+        assert!(grain(&stronger) < grain(&normal) * 0.90);
+        assert!(stronger[1].at(w / 2 - 2, h / 2) < 0.30);
+        assert!(stronger[1].at(w / 2 + 2, h / 2) > 0.65);
+        assert!(extra.sharpen_amount < regular.sharpen_amount);
+        assert!(extra.sharpen_coring > regular.sharpen_coring);
     }
 
     #[test]
