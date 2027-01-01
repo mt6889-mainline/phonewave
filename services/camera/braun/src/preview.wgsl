@@ -13,7 +13,7 @@ struct Params {
     // flags: bit 0 = mirror, bit 1 = is_mtk, bit 2 = has_shading,
     //        bit 3 = centre meter, bit 4 = refine (denoise/CAS/shadow floor),
     //        bit 5 = photo-parity display lift + temporal LTM, bit 6 = monochrome,
-    //        bit 7 = temporal denoise history is valid, bit 8 = exact CPU bins
+    //        bit 7 = temporal denoise history is valid, bit 8 = CPU bins + metering
     dims2: vec4<u32>,
     // Bayer cell offsets for [R, G1, G2, B]
     cell_dx: vec4<u32>,
@@ -316,7 +316,7 @@ fn main(
         }
 
         // Sample AE/AWB statistics on a 4x4 grid (~15k-32k cells per frame).
-        if ((x & 3u) == 0u) && ((y & 3u) == 0u) {
+        if (flags & 256u) == 0u && ((x & 3u) == 0u) && ((y & 3u) == 0u) {
             let luma = 0.2126 * ae_rgb.x + 0.7152 * ae_rgb.y + 0.0722 * ae_rgb.z;
             atomicAdd(&stats[1024u], u32(clamp(luma, 0.0, TONE_RANGE) * 512.0 + 0.5));
             if (flags & 8u) != 0u && x >= width / 4u && x < width - width / 4u && y >= height / 4u && y < height - height / 4u {

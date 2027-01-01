@@ -230,6 +230,86 @@ impl Binner {
             )
         }
     }
+
+    /// Meter the same sparse cells as the Vulkan path without contended GPU
+    /// atomics. Binning already read the raw frame, so no second raw pass or
+    /// image-sized intermediate allocation is needed. Preserve the shader's
+    /// fixed-point rounding before accumulating exposure and colour statistics.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn statistics(
+        &self,
+        camera: &crate::camera::Camera,
+        rendering: &crate::isp::Rendering,
+        digital: f32,
+        first_x: usize,
+        first_y: usize,
+        width: usize,
+        height: usize,
+        step: usize,
+    ) -> crate::isp::Stats {
+        use crate::isp::{Shader, ZONES_X, ZONES_Y, lift, stats_from_raw};
+        let mut histogram = [0u32; 256];
+        let mut middle = [0u32; 256];
+        let mut zones = vec![[0.0; 3]; ZONES_X * ZONES_Y];
+        let mut counts = vec![0; ZONES_X * ZONES_Y];
+        let mut luminance = 0u32;
+        let cells_x = camera.width as usize / 2;
+        let cells_y = camera.height as usize / 2;
+        let has_shading = !camera.colour.shading.is_empty();
+        let mut shader = has_shading.then(|| Shader::new(cells_x));
+        let cell = camera.bayer.cell().map(|(x, y)| y * 2 + x);
+        let scale = 1.0 / (1023.0 - camera.black);
+        for y in (0..height).step_by(4) {
+            if let Some(shader) = &mut shader {
+                shader.row(&rendering.shading, first_y + y * step, cells_y);
+            }
+            for x in (0..width).step_by(4) {
+                let bin = &self.bins[y * width + x];
+                let mut avg = cell.map(|i| bin.sum[i] as f32 / (step * step) as f32);
+                if matches!(camera.bayer, crate::camera::Bayer::Mono) {
+                    avg = [avg.iter().sum::<f32>() * 0.25; 4];
+                }
+                let brightest = avg.into_iter().fold(0.0f32, f32::max);
+                let peak = bin.peak.into_iter().max().unwrap_or(0) as f32;
+                let shade = shader
+                    .as_ref()
+                    .map_or([1.0; 3], |s| s.at(first_x + x * step));
+                let rgb = [avg[0], (avg[1] + avg[2]) * 0.5, avg[3]]
+                    .map(|v| (v - camera.black).max(0.0) * scale);
+                let rgb = std::array::from_fn::<_, 3, _>(|i| rgb[i] * shade[i]);
+                let ae =
+                    std::array::from_fn::<_, 3, _>(|i| lift(rgb[i] * rendering.wb[i], digital));
+                let luma = 0.2126 * ae[0] + 0.7152 * ae[1] + 0.0722 * ae[2];
+                luminance += (luma.clamp(0.0, 4.0) * 512.0 + 0.5) as u32;
+                if rendering.processing.centre_meter
+                    && x >= width / 4
+                    && x < width - width / 4
+                    && y >= height / 4
+                    && y < height - height / 4
+                {
+                    middle[(luma.clamp(0.0, 1.0) * 255.0 + 0.5) as usize] += 1;
+                }
+                let hbin =
+                    (((brightest - camera.black).max(0.0) * scale * 255.0) as usize).min(255);
+                histogram[hbin] += 1;
+                if peak < camera.clip {
+                    let zone = y * ZONES_Y / height * ZONES_X + x * ZONES_X / width;
+                    for (dst, v) in zones[zone].iter_mut().zip(rgb) {
+                        *dst += (v * 65536.0 + 0.5) as u32 as f64 / 65536.0;
+                    }
+                    counts[zone] += 1;
+                }
+            }
+        }
+        stats_from_raw(
+            &histogram,
+            zones,
+            counts,
+            luminance as f64 / 512.0,
+            (width.div_ceil(4) * height.div_ceil(4)) as u32,
+            &middle,
+        )
+    }
 }
 
 #[cfg(test)]

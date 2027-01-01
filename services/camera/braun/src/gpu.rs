@@ -103,6 +103,7 @@ fn compile_preview_shader(
         (256, flags & 256 != 0),
     ] {
         source = source.replace(&format!("(flags & {bit}u) != 0u"), &value.to_string());
+        source = source.replace(&format!("(flags & {bit}u) == 0u"), &(!value).to_string());
     }
     for (i, lane) in ["x", "y", "z", "w"].into_iter().enumerate() {
         let (dx, dy) = bayer.cell()[i];
@@ -1154,7 +1155,6 @@ fn temporal_params(gain: f32, digital: f32) -> [f32; 4] {
     ]
 }
 
-#[derive(Clone, Copy)]
 struct PendingPreview {
     submitted: Instant,
     geometry: [u32; 8],
@@ -1162,6 +1162,7 @@ struct PendingPreview {
     height: usize,
     out_width: usize,
     out_height: usize,
+    stats: Option<Stats>,
 }
 
 /// Per-camera-session Vulkan compute runner.
@@ -1326,18 +1327,16 @@ impl GpuSession {
 
         // CPU binning touches its own cached Vec while the preceding frame is
         // still on the GPU. Wait before changing any shared Vulkan resources.
-        if cpu_binned {
-            self.cpu_binner.as_mut().unwrap().prepare(
-                raw_data,
-                self.stride,
-                first_x,
-                first_y,
-                width,
-                height,
-                step,
-            )?;
-        }
-        let previous = if let Some(pending) = self.pending_preview.take() {
+        let cpu_stats = if cpu_binned {
+            let binner = self.cpu_binner.as_mut().unwrap();
+            binner.prepare(raw_data, self.stride, first_x, first_y, width, height, step)?;
+            Some(binner.statistics(
+                camera, rendering, digital, first_x, first_y, width, height, step,
+            ))
+        } else {
+            None
+        };
+        let previous = if let Some(mut pending) = self.pending_preview.take() {
             // SAFETY: the pending submission owns this fence and these buffers.
             unsafe {
                 self.gpu
@@ -1350,7 +1349,6 @@ impl GpuSession {
                 && now.duration_since(pending.submitted) <= Duration::from_millis(200)
             {
                 self.out_buf.invalidate(&self.gpu.device)?;
-                self.stats_buf.invalidate(&self.gpu.device)?;
                 let size = pending.out_width * pending.out_height * 4;
                 self.completed_pixels.resize(size, 0);
                 // SAFETY: the fence completed output writes. The owned copy
@@ -1362,10 +1360,13 @@ impl GpuSession {
                         size,
                     );
                 }
-                Some((
-                    pending,
-                    read_preview_stats(&self.stats_buf, pending.width, pending.height),
-                ))
+                let stats = if let Some(stats) = pending.stats.take() {
+                    stats
+                } else {
+                    self.stats_buf.invalidate(&self.gpu.device)?;
+                    read_preview_stats(&self.stats_buf, pending.width, pending.height)
+                };
+                Some((pending, stats))
             } else {
                 None
             }
@@ -1384,10 +1385,12 @@ impl GpuSession {
         self.params_buf.flush(&self.gpu.device)?;
 
         // SAFETY: stats_buf is mapped for STATS_U32S * 4 bytes.
-        unsafe {
-            std::ptr::write_bytes(self.stats_buf.ptr, 0, STATS_U32S * size_of::<u32>());
+        if !cpu_binned {
+            unsafe {
+                std::ptr::write_bytes(self.stats_buf.ptr, 0, STATS_U32S * size_of::<u32>());
+            }
+            self.stats_buf.flush(&self.gpu.device)?;
         }
-        self.stats_buf.flush(&self.gpu.device)?;
 
         let descriptor_set = match &self.raw_source {
             RawSource::Dmabuf(_) => *self
@@ -1518,6 +1521,7 @@ impl GpuSession {
             height,
             out_width,
             out_height,
+            stats: cpu_stats,
         });
         let readback_start = timing_start.map(|_| Instant::now());
         let (bgra, out_width, out_height, stats) = if let Some((pending, stats)) = previous {
@@ -1529,8 +1533,13 @@ impl GpuSession {
             )
         } else {
             self.out_buf.invalidate(device)?;
-            self.stats_buf.invalidate(device)?;
-            let stats = read_preview_stats(&self.stats_buf, width, height);
+            let stats =
+                if let Some(stats) = self.pending_preview.as_ref().and_then(|p| p.stats.as_ref()) {
+                    stats.clone()
+                } else {
+                    self.stats_buf.invalidate(device)?;
+                    read_preview_stats(&self.stats_buf, width, height)
+                };
             // SAFETY: this call waited for its submission above. No GPU writes
             // run until the caller releases the borrow at the next preview call.
             let bgra = unsafe { std::slice::from_raw_parts(self.out_buf.ptr, out_bytes) };
@@ -1898,6 +1907,14 @@ mod tests {
                     cam.bayer = bayer;
                     cam.rotation = ((i + step) % 4 * 90) as u32;
                     cam.mirror = i % 2 == 0;
+                    if i % 2 == 1 {
+                        cam.colour.shading.push(crate::camera::Shading {
+                            ct: 5000.0,
+                            gains: std::array::from_fn(|c| {
+                                std::array::from_fn(|j| 1.0 + (j % 17 + c) as f32 * 0.025)
+                            }),
+                        });
+                    }
                     let packed = noisy_raw(w, h, 22, w / 2);
                     let (raw, stride) = if mtk {
                         cam.pipeline = Pipeline::MtkSeninf {
@@ -1963,9 +1980,7 @@ mod tests {
                             error <= 2,
                             "CPU binning mismatch {error}, step={step}, layout={i}"
                         );
-                        assert!((as_.mean - cs.mean).abs() < 0.00001);
-                        assert_eq!(as_.high, cs.high);
-                        assert_eq!(as_.peak_high, cs.peak_high);
+                        as_.assert_near(&cs);
                     }
                 }
             }
@@ -2002,17 +2017,16 @@ mod tests {
         let mut rendering = Rendering::neutral(&cam.colour);
         rendering.processing.denoise = true;
         let mut previous = Vec::new();
+        let mut previous_stats = None;
         for i in 0..6 {
             let raw = raw_frame(10 + i);
-            let expected = reference
+            let (pixels, _, _, expected_stats) = reference
                 .preview(0, &raw, &cam, &rendering, 8., 1., 1., 100)
-                .unwrap()
-                .0
-                .to_vec();
-            let actual = pipeline
+                .unwrap();
+            let expected = pixels.to_vec();
+            let (actual, _, _, actual_stats) = pipeline
                 .preview(0, &raw, &cam, &rendering, 8., 1., 1., 100)
-                .unwrap()
-                .0;
+                .unwrap();
             let target = if i == 0 { &expected } else { &previous };
             assert_eq!(actual.len(), target.len());
             let max = actual
@@ -2022,20 +2036,21 @@ mod tests {
                 .max()
                 .unwrap();
             assert!(max <= 2, "pipelined frame mismatch {max} at frame {i}");
+            actual_stats.assert_near(previous_stats.as_ref().unwrap_or(&expected_stats));
             previous = expected;
+            previous_stats = Some(expected_stats);
         }
         // A pause must not return an old viewfinder image after a photo.
         std::thread::sleep(std::time::Duration::from_millis(210));
         let raw = raw_frame(93);
-        let expected = reference
+        let (pixels, _, _, expected_stats) = reference
             .preview(0, &raw, &cam, &rendering, 8., 1., 1., 100)
-            .unwrap()
-            .0
-            .to_vec();
-        let actual = pipeline
+            .unwrap();
+        let expected = pixels.to_vec();
+        let (actual, _, _, actual_stats) = pipeline
             .preview(0, &raw, &cam, &rendering, 8., 1., 1., 100)
-            .unwrap()
-            .0;
+            .unwrap();
+        actual_stats.assert_near(&expected_stats);
         assert_eq!(actual.len(), expected.len());
         assert!(
             actual
@@ -2046,14 +2061,15 @@ mod tests {
         for (rotation, zoom) in [(180, 1.), (270, 1.), (270, 2.), (90, 1.)] {
             cam.rotation = rotation;
             let raw = raw_frame(123);
-            let (pixels, ew, eh, _) = reference
+            let (pixels, ew, eh, expected_stats) = reference
                 .preview(0, &raw, &cam, &rendering, 8., 1., zoom, 100)
                 .unwrap();
             let expected = pixels.to_vec();
-            let (actual, aw, ah, _) = pipeline
+            let (actual, aw, ah, actual_stats) = pipeline
                 .preview(0, &raw, &cam, &rendering, 8., 1., zoom, 100)
                 .unwrap();
             assert_eq!((aw, ah), (ew, eh));
+            actual_stats.assert_near(&expected_stats);
             let max = actual
                 .iter()
                 .zip(&expected)

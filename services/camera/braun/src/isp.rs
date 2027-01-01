@@ -388,6 +388,7 @@ impl Shader {
 }
 
 /// What one frame says about the scene.
+#[derive(Clone)]
 pub struct Stats {
     /// Mean linear luminance, white balanced, after digital gain, 0 to 1.
     pub mean: f32,
@@ -403,6 +404,24 @@ pub struct Stats {
 }
 
 impl Stats {
+    #[cfg(test)]
+    pub(crate) fn assert_near(&self, other: &Self) {
+        assert!((self.mean - other.mean).abs() < 0.00001);
+        assert_eq!(self.high, other.high);
+        assert_eq!(self.peak_high, other.peak_high);
+        assert_eq!(self.centre.is_some(), other.centre.is_some());
+        if let (Some(a), Some(b)) = (self.centre, other.centre) {
+            assert!((a.0 - b.0).abs() < 0.0001);
+            assert!((a.1 - b.1).abs() <= 1.0 / 256.0);
+        }
+        assert_eq!(self.counts, other.counts);
+        for ((a, b), &count) in self.zones.iter().zip(&other.zones).zip(&self.counts) {
+            for (&a, &b) in a.iter().zip(b) {
+                assert!((a - b).abs() <= count as f64 / 65536.0 + 0.00001);
+            }
+        }
+    }
+
     /// Normalized 16x12 spatial luminance signature (mean-normalized) for
     /// low-false-positive CAF scene-change detection.
     pub fn scene_signature(&self) -> Option<[f32; ZONES_X * ZONES_Y]> {
