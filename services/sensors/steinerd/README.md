@@ -12,6 +12,19 @@ sensor hub and nothing more.
 
 ## What the phone needs
 
+Phones exposing sensors through Linux IIO use the IIO backend. Its compass
+converts magnetic readings from gauss to microtesla and fits the same
+hard-iron bias used by the other backends. Turn the phone through many
+orientations away from magnets to calibrate. Heading remains unknown until
+a fit is available. A saved fit starts with confidence 1 after restart,
+and fresh movement can raise confidence again. StateDirectory stores the
+per-handset bias. A fit confidence of 3 does not specify an angular error.
+
+The IIO light backend accepts processed illuminance or raw values with a
+scale. A legacy raw-only interface defaults to scale 1. Such readings are
+not calibrated lux, and need board-specific conversion before claiming
+accurate automatic brightness.
+
 - The ADSP running, with QRTR (`CONFIG_QRTR`, `CONFIG_QRTR_SMD`).
 - The sensor drivers on the ADSP read their configuration from the host at
   start, over FastRPC. `hexagonrpcd -s` serves it to the sensors PD from the

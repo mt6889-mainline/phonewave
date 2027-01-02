@@ -551,6 +551,7 @@ impl Daemon {
         state.props.has_compass = sensors.has_compass();
         state.props.has_light = sensors.has_light();
         state.props.has_proximity = sensors.has_proximity();
+        state.restore_mag_bias();
         self.publish(state);
 
         let started = Instant::now();
@@ -616,13 +617,8 @@ impl Daemon {
                     let (fx, fy, fz) = state.frame.vector(x as f32, y as f32, z as f32);
                     state.props.rotation_rate = (f64::from(fx), f64::from(fy), f64::from(fz));
                 }
-                if want_compass && let (Some(a), Some((mx, my, mz))) = (accel, sensors.read_mag()) {
-                    let (fx, fy, fz) = state.mag_frame.vector(mx as f32, my as f32, mz as f32);
-                    let m = (f64::from(fx), f64::from(fy), f64::from(fz));
-                    if let Some(h) = iio::tilt_heading(a, m) {
-                        state.props.heading = (h * 10.0).round() / 10.0 % 360.0;
-                        state.props.heading_accuracy = 1;
-                    }
+                if want_compass {
+                    state.iio_heading(accel, sensors.read_mag_ut());
                 }
                 if want_light && let Some(lux) = sensors.read_light() {
                     state.props.light = lux;
@@ -734,6 +730,28 @@ impl Daemon {
 }
 
 impl State {
+    /// IIO has no hub-provided calibration event. Fit in microtesla in the
+    /// sensor frame, then remove the bias before rotating to the screen.
+    fn iio_heading(&mut self, accel: Option<(f64, f64, f64)>, mag: Option<[f32; 3]>) {
+        self.props.heading = -1.0;
+        self.props.heading_accuracy = 0;
+        let (Some(a), Some(m)) = (accel, mag) else {
+            return;
+        };
+        if let Some(fit) = self.hard_iron.feed(m) {
+            self.calibrated(fit);
+        }
+        if self.mag_accuracy > 0 {
+            let m = iio::subtract_bias(m, self.mag_bias);
+            let (fx, fy, fz) = self.mag_frame.vector(m[0], m[1], m[2]);
+            let m = (f64::from(fx), f64::from(fy), f64::from(fz));
+            if let Some(h) = iio::tilt_heading(a, m) {
+                self.props.heading = (h * 10.0).round() / 10.0 % 360.0;
+                self.props.heading_accuracy = self.mag_accuracy;
+            }
+        }
+    }
+
     fn command(&mut self, c: Command) -> Option<async_channel::Sender<()>> {
         match c {
             Command::Claim(kind, who, reply) => {
@@ -844,7 +862,10 @@ impl State {
         }
         if !self.first_reading.is_empty()
             || self.claims.get(&Kind::Accel).is_some_and(|c| !c.is_empty())
-            || (self.claims.get(&Kind::Compass).is_some_and(|c| !c.is_empty())
+            || (self
+                .claims
+                .get(&Kind::Compass)
+                .is_some_and(|c| !c.is_empty())
                 && self.lacks_rotation_vector())
         {
             return None;
@@ -938,12 +959,7 @@ impl State {
             (true, None) => {
                 self.fusion = Some(Fusion::new());
                 // The bias a past run fitted, until this one fits again.
-                if self.mag_accuracy == 0
-                    && let Some(b) = magcal::load()
-                {
-                    self.mag_bias = b;
-                    self.mag_accuracy = 1;
-                }
+                self.restore_mag_bias();
             }
             (false, Some(_)) => {
                 self.fusion = None;
@@ -1206,6 +1222,17 @@ impl State {
         }
     }
 
+    /// A previous fit is a low-confidence starting point until movement
+    /// supplies enough readings to fit again. All backends store microtesla.
+    fn restore_mag_bias(&mut self) {
+        if self.mag_accuracy == 0
+            && let Some(b) = magcal::load()
+        {
+            self.mag_bias = b;
+            self.mag_accuracy = 1;
+        }
+    }
+
     /// Takes steinerd's own fit of the magnetometer's bias.
     fn calibrated(&mut self, fit: Result<magcal::Bias, magcal::Miss>) {
         match fit {
@@ -1320,8 +1347,7 @@ impl State {
         let available = |source| self.sensors.get(&source).is_some_and(|s| s.available);
         let has = |kind| {
             available(sources(kind)[0])
-                || (kind == Kind::Light
-                    && (available(Source::WiseRgb) || available(Source::Color)))
+                || (kind == Kind::Light && (available(Source::WiseRgb) || available(Source::Color)))
         };
         self.props.has_orientation = has(Kind::Orientation);
         self.props.has_light = has(Kind::Light);
@@ -1357,6 +1383,39 @@ fn heading_accuracy(radians: Option<f32>) -> u8 {
 #[cfg(test)]
 mod tests {
     use crate::fusion::heading;
+
+    #[test]
+    fn iio_does_not_publish_an_uncalibrated_heading() {
+        let mut state = super::State::default();
+        state.iio_heading(Some((0.0, 0.0, 9.8)), Some([32.0, 10.0, 40.0]));
+        assert_eq!(state.props.heading, -1.0);
+        assert_eq!(state.props.heading_accuracy, 0);
+    }
+
+    #[test]
+    fn iio_uses_the_saved_bias_and_its_confidence() {
+        let mut state = super::State {
+            mag_bias: [32.0, -20.0, 80.0],
+            mag_accuracy: 1,
+            ..super::State::default()
+        };
+        state.iio_heading(Some((0.0, 0.0, 9.8)), Some([32.0, 10.0, 40.0]));
+        assert!(close(state.props.heading, 0.0));
+        assert_eq!(state.props.heading_accuracy, 1);
+        state.mag_accuracy = 3;
+        state.iio_heading(Some((0.0, 0.0, 9.8)), Some([32.0, 10.0, 40.0]));
+        assert_eq!(state.props.heading_accuracy, 3);
+    }
+
+    #[test]
+    fn missing_iio_samples_clear_a_previous_heading() {
+        let mut state = super::State::default();
+        state.props.heading = 123.0;
+        state.props.heading_accuracy = 3;
+        state.iio_heading(None, Some([32.0, 10.0, 40.0]));
+        assert_eq!(state.props.heading, -1.0);
+        assert_eq!(state.props.heading_accuracy, 0);
+    }
 
     /// A turn of `degrees` about `axis` as a rotation vector.
     fn turn(axis: [f32; 3], degrees: f32) -> (f32, f32, f32, f32) {

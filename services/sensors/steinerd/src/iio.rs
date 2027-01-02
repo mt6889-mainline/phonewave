@@ -265,8 +265,9 @@ impl Sensors {
         self.gyro.as_ref()?.read()
     }
 
-    pub fn read_mag(&self) -> Option<(f64, f64, f64)> {
-        self.mag.as_ref()?.read()
+    /// IIO magnetometers use gauss. The shared hard-iron fit uses microtesla.
+    pub fn read_mag_ut(&self) -> Option<[f32; 3]> {
+        microtesla(self.mag.as_ref()?.read()?)
     }
 
     pub fn read_light(&self) -> Option<f64> {
@@ -278,10 +279,22 @@ impl Sensors {
     }
 }
 
+fn microtesla((x, y, z): (f64, f64, f64)) -> Option<[f32; 3]> {
+    let m = [x, y, z].map(|v| (v * 100.0) as f32);
+    m.iter().all(|v| v.is_finite()).then_some(m)
+}
+
+pub fn subtract_bias(m: [f32; 3], bias: [f32; 3]) -> [f32; 3] {
+    [m[0] - bias[0], m[1] - bias[1], m[2] - bias[2]]
+}
+
 /// Tilt-compensated magnetic heading in degrees clockwise from north, from
 /// accelerometer reaction `a` (gravity up) and magnetic field `m`, both in
 /// the screen's frame (x right, y top, z out of the screen).
 pub fn tilt_heading(a: (f64, f64, f64), m: (f64, f64, f64)) -> Option<f64> {
+    if ![a.0, a.1, a.2, m.0, m.1, m.2].iter().all(|v| v.is_finite()) {
+        return None;
+    }
     let a_len = (a.0 * a.0 + a.1 * a.1 + a.2 * a.2).sqrt();
     if a_len < 1.0 {
         return None;
@@ -333,6 +346,13 @@ mod tests {
     }
 
     #[test]
+    fn gauss_is_converted_to_microtesla_for_the_shared_fit() {
+        assert_eq!(microtesla((0.32, -0.2, 0.8)), Some([32.0, -20.0, 80.0]));
+        assert!(microtesla((f64::NAN, 0.0, 0.0)).is_none());
+        assert!(microtesla((0.0, f64::INFINITY, 0.0)).is_none());
+    }
+
+    #[test]
     fn mount_matrix_parses_and_rotates() {
         let m = MountMatrix::parse("0, -1, 0; 1, 0, 0; 0, 0, 1").unwrap();
         assert_eq!(m.apply((1.0, 2.0, 3.0)), (-2.0, 1.0, 3.0));
@@ -354,5 +374,27 @@ mod tests {
         // Upright (u = +y), back (-z) faces magnetic north -> heading 0 deg.
         let h = tilt_heading((0.0, 9.8, 0.0), (0.0, -40.0, -20.0)).unwrap();
         assert!(close(h, 0.0), "{h}");
+    }
+
+    #[test]
+    fn bias_is_removed_before_heading() {
+        let bias = [52.0, 18.0, -186.0];
+        let raw = [52.0, 48.0, -226.0];
+        let m = subtract_bias(raw, bias);
+        assert_eq!(m, [0.0, 30.0, -40.0]);
+        let h = tilt_heading((0.0, 0.0, 9.8), (m[0].into(), m[1].into(), m[2].into()));
+        assert!(close(h.unwrap(), 0.0));
+        let wrong = tilt_heading((0.0, 0.0, 9.8), (52.0, 48.0, -226.0));
+        assert!(!close(wrong.unwrap(), 0.0));
+    }
+
+    #[test]
+    fn invalid_vectors_have_no_heading() {
+        for v in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert!(tilt_heading((v, 0.0, 9.8), (0.0, 30.0, -40.0)).is_none());
+            assert!(tilt_heading((0.0, 0.0, 9.8), (0.0, v, -40.0)).is_none());
+        }
+        assert!(tilt_heading((0.0, 0.0, 0.0), (0.0, 30.0, -40.0)).is_none());
+        assert!(tilt_heading((0.0, 0.0, 9.8), (0.0, 0.0, -40.0)).is_none());
     }
 }
